@@ -41,7 +41,7 @@ def main() -> None:
     args = p.parse_args()
     d = args.results_dir
     closed = load(d / "closed_book.jsonl")
-    cells = ["G", "C.O", "C.K", "C.T", "C.Z", "R.O", "R.K", "P.O", "P.K", "P.T", "P.Z"]
+    cells = ["G", "C.O", "C.OK", "C.K", "C.T", "C.Z", "R.O", "R.OK", "R.K", "P.O", "P.K", "P.T", "P.Z"]
 
     for size in args.sizes.split(","):
         mem = {c: load(d / "memory" / f"{c}-{size}.jsonl") for c in cells}
@@ -63,8 +63,13 @@ def main() -> None:
                   f"{statistics.mean(cov):.2f} | {statistics.mean(r[i]['coverage'] for i in ids):.1f} | "
                   f"{statistics.mean(r[i]['n_states'] for i in ids):.2f} | "
                   f"{statistics.mean(r[i]['bytes_read'] for i in ids) / 1e6:.0f} |")
-        pairs = [("R.O - G (capacity + partition)", "R.O", "G"), ("C.O - R.O (grouping by concept)", "C.O", "R.O"),
-                 ("P.O - C.O (interference left inside shared states)", "P.O", "C.O"),
+        pairs = [("R.O - G (capacity + partition, best-case states)", "R.O", "G"),
+                 ("C.O - R.O (grouping by concept, best-case states)", "C.O", "R.O"),
+                 ("P.O - C.O (interference left in best-case shared states)", "P.O", "C.O"),
+                 ("R.OK - G (capacity + partition, gated concept routing)", "R.OK", "G"),
+                 ("C.OK - R.OK (grouping by concept, gated concept routing)", "C.OK", "R.OK"),
+                 ("P.O - C.OK (interference left in the states concept routing reads)", "P.O", "C.OK"),
+                 ("C.K - C.OK (routing gap vs gated concept routing)", "C.K", "C.OK"),
                  ("C.K - C.O (routing gap, C)", "C.K", "C.O"), ("P.K - P.O (routing gap, P)", "P.K", "P.O"),
                  ("P.T - P.O (routing gap, text)", "P.T", "P.O"), ("C.K - C.T (concept vs text routing)", "C.K", "C.T"),
                  ("P.K - P.T (concept vs text routing, per-passage)", "P.K", "P.T"), ("C.K - P.T (concept index vs BM25 passages)", "C.K", "P.T"),
@@ -79,7 +84,8 @@ def main() -> None:
                   ", ".join(f"{c} {(em(mem[c], ids) - em(closed, ids)) / ceiling:.2f}" for c in cells
                             if mem[c] and ceiling > 0 and all(i in mem[c] for i in ids)))
 
-        for variant, label in (("shuffled", "shuffled corpus"), ("counterfactual", "answer-swapped corpus")):
+        for variant, label in (("shuffled", "shuffled corpus"), ("ablated", "gold-ablated corpus"),
+                               ("counterfactual", "answer-swapped corpus")):
             rows = []
             for c in cells:
                 other = load(d / variant / f"{c}-{size}.jsonl")
@@ -93,15 +99,24 @@ def main() -> None:
                 print("|---|---:|---:|---|" + ("---:|" if variant == "counterfactual" else ""))
                 print("\n".join(rows))
 
+        if size == "Mglobal":  # questions whose gold passage is not written (dev_out): harm / spurious gain
+            out_ids = [i for i, r in first.items() if r.get("group") == "dev_out"]
+            if out_ids and closed:
+                print(f"\ndev_out (gold not written, {len(out_ids)} questions; closed-book {em(closed, out_ids):.1f}):\n")
+                print("| cell | EM | vs closed-book |\n|---|---:|---|")
+                for c in cells:
+                    if mem[c] and all(i in mem[c] for i in out_ids):
+                        print(f"| {c} | {em(mem[c], out_ids):.1f} | {diff(mem[c], closed, out_ids)} |")
+
         strata = {"named questions": lambda r: r["named"], "descriptive questions": lambda r: not r["named"]}
         if closed:
             strata.update({"closed-book right": lambda r, _c=closed: _c[r["question_id"]]["exact_match"] > 0,
                            "closed-book wrong": lambda r, _c=closed: _c[r["question_id"]]["exact_match"] == 0})
-        print("\n| stratum (n) | " + " | ".join(c for c in ("G", "C.K", "P.K", "P.T", "C.O", "P.O")) + " |\n|---|" + "---:|" * 6)
+        print("\n| stratum (n) | " + " | ".join(c for c in ("G", "C.K", "P.K", "P.T", "C.OK", "P.O")) + " |\n|---|" + "---:|" * 6)
         for name, pred in strata.items():
             sel = [i for i in ids if pred(first[i])]
             if sel:
-                print(f"| {name} ({len(sel)}) | " + " | ".join(f"{em(mem[c], sel):.1f}" if mem[c] else "-" for c in ("G", "C.K", "P.K", "P.T", "C.O", "P.O")) + " |")
+                print(f"| {name} ({len(sel)}) | " + " | ".join(f"{em(mem[c], sel):.1f}" if mem[c] else "-" for c in ("G", "C.K", "P.K", "P.T", "C.OK", "P.O")) + " |")
 
     layouts = d / "layouts.jsonl"
     if layouts.exists():

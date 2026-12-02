@@ -93,6 +93,18 @@ for reader training):
   small numerical amount (max |diff| ~4% of the largest entry between batch sizes 1, 5 and 64 in a check; identical
   for identical batching). This is noise of the base pipeline, not specific to sharding.
 
+## Post-lock additions (declared; no locked choice changed)
+
+- Cells **C.OK / R.OK** (concept routing restricted to the states that hold the gold passage) were added after the
+  memory-variant results at M = 16 showed that the oracle cells C.O / R.O pick the smallest state holding the gold
+  passage, which is nearly always a singleton, so they equal P.O and say nothing about shared states.
+- Variant **ablated** (global only: dev_in questions against the corpus without their own passages) replaces the
+  shuffled corpus, which does not exist at 4,342 passages.
+- `meta-*.json` names carry the variants; `seeds.py` and `analysis_*.md` were added.
+- Seeds 1 and 2 (reader retrained with `--seed`, `run_qa.py --seed`) ran the memory variant for sizes 64, 1,024 and
+  global with cells G, C.O, C.OK, C.K, C.T, R.O, R.OK, R.K, P.O, P.K, P.T.
+
 ## Status
 
-See `RESULTS.md` (not written until the evaluation runs are finished).
+Evaluation finished for seed 0 (all sizes, variants and cells) and seeds 1 and 2 (subset above). Results:
+`RESULTS.md`.

@@ -85,3 +85,10 @@ def test_paired_bootstrap_detects_a_shift():
     b = [0.0] * 40 + [0.0] * 10
     mean, lo, hi = ci.paired_bootstrap(a, b, n_boot=500)
     assert mean == pytest.approx(0.8) and 0 < lo <= mean <= hi
+
+
+def test_gated_routing_picks_the_gold_state_closest_to_the_question():
+    layout = ci.Layout("C", [[0, 1], [0], [2]], _unit([1, 0], [0, 1], [1, 1]))
+    assert ci.gated_states(layout, gold=0, question_keys=_unit([0, 1]), k=1) == [1]
+    assert ci.gated_states(layout, gold=0, question_keys=_unit([1, 0]), k=2) == [0, 1]
+    assert ci.gated_states(layout, gold=2, question_keys=torch.zeros(0, 2), k=1) == [2]

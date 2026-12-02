@@ -207,6 +207,21 @@ def oracle_states(layout: Layout, gold: int, k: int) -> list[int]:
     return states[:k]
 
 
+def gated_states(layout: Layout, gold: int, question_keys: Tensor, k: int) -> list[int]:
+    """Concept routing restricted to the states holding the gold passage.
+
+    Among those states, the ``k`` whose key is closest to any question mention (ties: smaller, lower id);
+    without mention keys or state keys, the smallest states.
+    """
+
+    candidates = layout.passage_states[gold]
+    if layout.keys is None or question_keys.shape[0] == 0:
+        return sorted(candidates, key=lambda s: (len(layout.members[s]), s))[:k]
+    scores = (question_keys.float() @ layout.keys[candidates].float().T).max(dim=0).values.tolist()
+    ranked = sorted(zip(candidates, scores), key=lambda t: (-t[1], len(layout.members[t[0]]), t[0]))
+    return [s for s, _ in ranked[:k]]
+
+
 def states_for_passages(layout: Layout, ranked_passages: list[int], k: int) -> list[int]:
     """Text routing on a shared layout: states holding the ranked passages, in rank order, up to ``k``.
 

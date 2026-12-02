@@ -7,9 +7,13 @@ K concept keys, T BM25 text, Z random). A question reads the **mean** of its k s
 (identical to the mean of the k reads: the read is linear in the state). Qwen is frozen, the reader is
 the PR #15 Variant 1 per-token-beta LoRA checkpoint, and memory is always written by frozen Qwen.
 
-Cells (layout.routing): G, C.O, C.K, C.T, C.Z, R.O, R.K, P.O, P.K, P.T, P.Z.
+Cells (layout.routing): G, C.O, C.K, C.T, C.Z, R.O, R.K, P.O, P.K, P.T, P.Z and, added after the first
+M16 results (see README "Post-lock additions"), C.OK and R.OK: concept routing restricted to the states
+that hold the gold passage.
 Variants: memory (corpus holds the gold passages), shuffled (corpus = unrelated calibration passages),
-counterfactual (every corpus passage replaced by its answer-swapped version).
+counterfactual (every corpus passage replaced by its answer-swapped version), ablated (global corpus only:
+the dev_in questions asked against the corpus without their own gold passages; the paired substitute for
+"shuffled" at global scale, where no unrelated corpus of the same size exists).
 Output: one resumable JSONL per (variant, cell, size) under ``--output-dir``.
 """
 
@@ -39,7 +43,7 @@ from memwmlm.models.delta_qwen import DeltaMemoryConfig, DeltaMemoryQwen
 from memwmlm.models.qwen import QwenChatPromptFormatter
 from memwmlm.models.shard_writer import StateWriter
 
-ALL_CELLS = ("G", "C.O", "C.K", "C.T", "C.Z", "R.O", "R.K", "P.O", "P.K", "P.T", "P.Z")
+ALL_CELLS = ("G", "C.O", "C.K", "C.T", "C.Z", "R.O", "R.K", "P.O", "P.K", "P.T", "P.Z", "C.OK", "R.OK")
 
 
 def git(*cmd: str) -> str | None:
@@ -133,6 +137,10 @@ def route(cell: str, layouts: dict[str, ci.Layout], table: KeyTable, instance: I
         if gold is None:
             return []
         return [gold] if layout_name == "P" else ci.oracle_states(layout, gold, k)
+    if routing == "OK":  # concept routing restricted to the states that hold the gold passage
+        if gold is None:
+            return []
+        return ci.gated_states(layout, gold, table.mentions(f"q:{q['question_id']}"), k)
     if routing == "Z":
         return ci.random_states(layout, k, random.Random(f"{seed}:{q['question_id']}"))
     if routing == "K":
@@ -161,8 +169,8 @@ def layout_report(layout: ci.Layout, instance: Instance, env: Env, name: str) ->
 
 def run_instance(env: Env, table: KeyTable, instance: Instance, variant: str, size_tag: str, cells: list[str],
                  args, out_dir: Path, reports: list[dict]) -> None:
-    if variant == "shuffled":  # the gold passage is absent: oracle routing is undefined
-        cells = [c for c in cells if not c.endswith(".O")]
+    if variant in ("shuffled", "ablated"):  # the gold passage is absent: oracle routing is undefined
+        cells = [c for c in cells if not c.endswith((".O", ".OK"))]
     need = {c.split(".")[0] for c in cells}
     layouts = layouts_of(table, instance, args.tau, args.seed, need)
     env.cache.clear()
@@ -240,6 +248,11 @@ def build_instances(args, rows, table) -> list[tuple[str, str, list[Instance]]]:
         asked = [r["question_id"] for r in read_jsonl(args.banks_dir / "eval.jsonl")]
         for variant in args.variants:
             if variant == "shuffled":
+                continue
+            if variant == "ablated":  # same dev_in questions, corpus without their gold passages (paired control)
+                kept = [c["question_id"] for c in corpus if c["group"] != "dev_in"]
+                inst = make_instance("global-abl", kept, [q for q in asked if rows[q]["group"] == "dev_in"], rows, table)
+                plans.append((variant, "Mglobal", [inst]))
                 continue
             cf = {c["question_id"] for c in corpus if c["group"] == "dev_in"} if variant == "counterfactual" else set()
             inst = make_instance("global-cf" if cf else "global", qids, [q for q in asked if not cf or rows[q]["group"] == "dev_in"],

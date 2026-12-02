@@ -286,3 +286,14 @@ Experiment: `experiments/issue-6-delta-rule-memory/` (`RESULTS.md` "Answer" and 
 - Frozen-read sanity checks: storage works (near-lossless with whitened + DPFP keys up to 64 passages); the untrained linear read cannot pick the answer out of a passage.
 
 **Decision (forward, open):** a trained delta-rule read is a working memory for a few passages, not a factual store. Building on it needs: scaling past 16–64 passages, a V2 reader that does not damage closed-book recall, more seeds and Qwen3-4B.
+
+## 2026-12-02 — Issue #19: concept-sharded delta memory (branch `issue-19-concept-sharded-memory`, builds on PR #15)
+
+Issue: https://github.com/Necr0x0Der/memWMLM/issues/19 (design, amendment 2026-12-02), discussion in #18. Experiment: `experiments/issue-19-concept-sharded-memory/` (`README.md` with the protocol lock, `RESULTS.md`). Qwen3-1.7B frozen, PR #15 Variant 1 per-token-beta reader (retrained; reproduces PR #15's N = 1 / 4 / 16 / 64 numbers within about 1.5 points), TriviaQA fact passages, k = 1 state read.
+
+- One global delta state collapses with corpus size (EM 27.1 / 14.9 / 9.9 / 0.6 / 0.0 at 16 / 64 / 256 / 1,024 / 4,342 passages; closed-book 19.5). Concept-sharded states with concept-key routing keep 43.5 / 40.3 / 37.0 / 33.1 / 29.3. The pre-declared success criteria (beats G, random states, shuffled/gold-ablated and answer-swapped corpora with CIs > 0; retention 0.60 > 0.5 at 64 passages) are met.
+- The gain comes from small states, not from concept grouping: random partitions with the same state sizes read through the same gold-gated routing score the same (concept - random grouping: -0.7 to +3.3, CI above 0 in one of five sizes). EM with the gold passage in the read state falls with the number of passages in the state (about 55 for 1, 40 for 2-4, 25-35 for 5-16, 15-20 for 17-64, below 15 for 65 or more).
+- Concept routing (spaCy mentions, Qwen layer-9 mention keys) is a separate loss of 10-13 points that does not grow with corpus size, and is worse than BM25 over per-passage states at every size (-7 to -13). Sharing states in concept nodes costs nothing relative to per-passage states under the same routing.
+- Memory: 9,677 states of 14.7 MB (142 GB) for 4,342 short passages, about 3 times the raw K/V of those passages (estimate). Not a practical memory in this form.
+
+**Decision (forward, open):** concept addressing over delta states is not shown to help beyond partitioning; the open parts are the keys (learned or KG-linked) and the reader (several states, larger states). Single seed in the lock, three seeds for the main differences; Qwen3-1.7B only.

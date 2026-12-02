@@ -161,6 +161,16 @@ Not supported:
 - Runs were made at commit `0c8968a` plus the uncommitted edits listed in the README (run_qa.py cells / variants,
   analysis scripts); the committed code contains them. Per-question predictions are local (`runs/`, ignored).
 
+## Relation to the PR #15 update of 2026-12-02
+
+After the runs above, PR #15 added a slotted memory with learned routing, a second reader, and diagnostics (see its
+`RESULTS.md` "Update 2026-12-02" and `docs/decisions.md`). That work reports the same two limits from another angle:
+a lossless write does not help, and routing to the right slot/passage is the main remaining loss. This experiment
+adds corpus-size curves for the state-size interference and for concept versus text routing on a fixed reader. The
+two use different readers (SQuAD-trained reader v2 and slots there; the PR #15 TriviaQA LoRA reader here), so their
+absolute numbers are not comparable. Merging PR #15 at `9ce1d82` into this branch left the outputs of the cells
+G, C.K and P.O at M = 16 unchanged (1,024 of 1,024 predictions identical on rerun).
+
 ## Handoff
 
 - Reusable: `concept_index.py` (index, layouts, routing, gated routing, bootstrap), `shard_writer.py` (streaming

@@ -469,3 +469,157 @@ def test_writer_lora_starts_as_frozen_write_and_gets_gradients():
     sum(s.square().sum() for s in written.values()).backward()
     assert memory.writer.up_k.grad.abs().sum() > 0 and memory.writer.up_v.grad.abs().sum() > 0
     memory.close()
+
+
+def test_exact_write_returns_each_stored_value_and_is_converged_delta_rule():
+    from torch.nn import functional as F
+
+    from memwmlm.memory import delta_rule
+    from memwmlm.models.delta_qwen import TokenBeta, dpfp
+
+    qwen = _tiny_qwen()
+    ids, mask = _batch()
+    for nu in (0, 2):
+        config = DeltaMemoryConfig(key_expand=nu, center_keys=True, center_queries=bool(nu), write="exact",
+                                   exact_ridge=1e-6)
+        memory = DeltaMemoryQwen(qwen, config)
+        k, v, m = memory.capture_passages(ids, mask)
+        memory.calibrate_key_mean(k, m)
+        state = memory.build_state(k, v, m)
+        for n, index in enumerate(memory.layer_indices):
+            keys = (k[n][:, m] - memory.key_mean[index][:, None]).float()
+            keys = F.normalize(dpfp(keys, nu) if nu else keys, dim=-1)
+            values = v[n][:, m].float()
+            if nu:  # T (9) < key dim (64): every stored token reads back its own value
+                torch.testing.assert_close(keys @ state[index], values, atol=2e-3, rtol=2e-3)
+                # the delta rule repeated until it stops changing reaches the same state
+                s = torch.zeros_like(state[index])
+                for _ in range(3000):
+                    s = delta_rule.write(s, keys, values, beta=1.0)
+                torch.testing.assert_close(s, state[index], atol=2e-3, rtol=2e-3)
+        # exact_beta with beta = 1 everywhere equals exact
+        memory.config.write = "exact_beta"
+        memory.beta_proj = TokenBeta(len(memory.layer_indices), memory.num_kv_heads, qwen.config.hidden_size, 0.5)
+        with torch.no_grad():
+            memory.beta_proj.bias.fill_(30.0)
+        k2, v2, m2 = memory.capture_passages(ids, mask)
+        weighted = memory.build_state(k2, v2, m2, hidden=memory.last_hidden)
+        for index in state:
+            torch.testing.assert_close(weighted[index], state[index], atol=1e-4, rtol=1e-4)
+        memory.close()
+
+
+def test_key_shift_adds_previous_centred_key_within_the_passage():
+    qwen = _tiny_qwen()
+    ids, mask = _batch()
+    memory = DeltaMemoryQwen(qwen, DeltaMemoryConfig(beta=0.7, center_keys=True))
+    k, v, m = memory.capture_passages(ids, mask)
+    memory.calibrate_key_mean(k, m)
+    # manual shifted keys: written tokens are 1..6 (row 0) and 8..11 (row 1); the first of each has no predecessor
+    mean = torch.stack([memory.key_mean[i] for i in memory.layer_indices])[:, :, None]
+    manual = k.float().clone()
+    for t in list(range(2, 7)) + list(range(9, 12)):
+        manual[:, :, t] = k[:, :, t].float() + 0.5 * (k[:, :, t - 1].float() - mean[:, :, 0])
+    expected = memory.build_state(manual, v, m)
+    memory.config.key_shift = 0.5
+    shifted = memory.build_state(k, v, m)
+    for index in expected:
+        torch.testing.assert_close(shifted[index], expected[index])
+    # slotted build: shift computed once over all tokens, then split by slot
+    slot = torch.tensor([0] * 7 + [1] * 7)
+    memory.config.key_shift = 0.0
+    manual_slots = memory.build_slotted_state(manual, v, slot & m.long() | (~m).long() * 5, 6)
+    memory.config.key_shift = 0.5
+    slots = memory.build_slotted_state(k, v, slot & m.long() | (~m).long() * 5, 6)
+    for index in slots:  # slots 0 / 1 hold the passages (slot 5 = sink and padding, never written in use)
+        torch.testing.assert_close(slots[index][:2], manual_slots[index][:2])
+    memory.close()
+
+
+def test_key_window_writer_starts_as_plain_write_stays_in_passage_and_trains():
+    from memwmlm.models.delta_qwen import KeyWindowWriter, TokenBeta
+
+    qwen = _tiny_qwen()
+    ids, mask = _batch()
+    memory = DeltaMemoryQwen(qwen, DeltaMemoryConfig(beta=0.7, center_keys=True))
+    k, v, m = memory.capture_passages(ids, mask)
+    memory.calibrate_key_mean(k, m)
+    fixed = memory.build_state(k, v, m)
+    memory.key_writer = KeyWindowWriter(len(memory.layer_indices), memory.num_kv_heads, memory.head_dim,
+                                        qwen.config.hidden_size, rank=4)
+    memory.beta_proj = TokenBeta(len(memory.layer_indices), memory.num_kv_heads, qwen.config.hidden_size, 0.7)
+    k, v, m = memory.capture_passages(ids, mask)
+    hidden = memory.last_hidden
+    written = memory.build_state(k, v, m, hidden=hidden)
+    for index in fixed:
+        torch.testing.assert_close(written[index], fixed[index], atol=1e-4, rtol=1e-4)
+    sum(s.square().sum() for s in written.values()).backward()
+    assert memory.key_writer.up.grad.abs().sum() > 0
+    # window: token t sees tokens t-3..t of its own passage only
+    torch.nn.init.normal_(memory.key_writer.up)
+    with torch.no_grad():
+        base = memory.key_writer(hidden, memory.last_positions)
+        changed = hidden.clone()
+        changed[:, 6] += 1.0  # last token of passage 0
+        out = memory.key_writer(changed, memory.last_positions)
+        torch.testing.assert_close(out[:, :, 7:], base[:, :, 7:])  # passage 1 unchanged
+        torch.testing.assert_close(out[:, :, :6], base[:, :, :6])  # earlier tokens unchanged (causal)
+        assert not torch.allclose(out[:, :, 6], base[:, :, 6])
+        changed = hidden.clone()
+        changed[:, 2] += 1.0
+        out = memory.key_writer(changed, memory.last_positions)
+        assert all(not torch.allclose(out[:, :, t], base[:, :, t]) for t in (2, 3, 4, 5))  # window 4
+        torch.testing.assert_close(out[:, :, 6:], base[:, :, 6:])
+    memory.close()
+
+
+def test_fixed_mass_kernels_keep_memory_weight_and_change_only_its_split():
+    """softmax_rope = the joint softmax (= passage in context); other kernels keep the memory's total weight."""
+
+    qwen = _tiny_qwen()
+    gen = torch.Generator().manual_seed(5)
+    passage, prompt = torch.randint(0, 64, (1, 6), generator=gen), torch.randint(0, 64, (1, 4), generator=gen)
+    with torch.no_grad():
+        reference = qwen(input_ids=torch.cat([passage, prompt], 1)).logits[:, 6:]
+    outputs = {}
+    for kernel, power in (("softmax_rope", 1.0), ("softmax_free", 1.0), ("poly", 0.0), ("poly", 4.0)):
+        memory = DeltaMemoryQwen(qwen, DeltaMemoryConfig(read="knn", knn_top_k=0, skip_first_token=False,
+                                                         center_keys=True, knn_kernel=kernel, knn_power=power))
+        k, v, m = memory.capture_passages(passage, torch.ones_like(passage))
+        memory.calibrate_key_mean(memory.last_raw_keys, m)
+        state = memory.build_state(k, v, m)
+        assert len(state[0]) == 4 and int(state[0][3].sum()) == 1  # one passage -> one sink token
+        with torch.no_grad(), memory.reading(state):
+            outputs[(kernel, power)] = qwen(input_ids=prompt).logits
+        with torch.no_grad(), memory.reading(null_state(state)):
+            empty = qwen(input_ids=prompt).logits
+        with torch.no_grad():
+            torch.testing.assert_close(empty, qwen(input_ids=prompt).logits)
+        memory.close()
+    torch.testing.assert_close(outputs[("softmax_rope", 1.0)], reference, rtol=1e-4, atol=1e-4)
+    for key, out in outputs.items():
+        if key != ("softmax_rope", 1.0):
+            assert not torch.allclose(out, reference, atol=1e-4)
+
+
+def test_fixed_mass_poly_zero_is_uniform_average_of_memory_values():
+    from memwmlm.models.delta_qwen import fixed_mass_memory_attention
+
+    torch.manual_seed(0)
+    q, qm, qp = torch.randn(1, 4, 3, 8), torch.randn(1, 4, 3, 8), torch.randn(1, 4, 3, 8)
+    k, v = torch.randn(1, 2, 3, 8), torch.randn(1, 2, 3, 8)
+    mk, mv, raw = torch.randn(2, 5, 8), torch.randn(2, 5, 8), torch.randn(2, 5, 8)
+    mean = torch.zeros(2, 8)
+    sink = torch.tensor([True, False, False, False, False])
+    ref = fixed_mass_memory_attention(q, k, v, None, qm, mk, mv, 0.3, qp, raw, sink, mean, "softmax_rope", 1.0)
+    uni = fixed_mass_memory_attention(q, k, v, None, qm, mk, mv, 0.3, qp, raw, sink, mean, "poly", 0.0)
+    # same context part and memory mass; memory part = mass * mean of values
+    logits_m = torch.einsum("bhgtd,hmd->bhgtm", qm.view(1, 2, 2, 3, 8), mk) * 0.3
+    logits_c = torch.einsum("bhgtd,bhsd->bhgts", q.view(1, 2, 2, 3, 8), k) * 0.3
+    logits_c = logits_c.masked_fill(~torch.ones(3, 3, dtype=torch.bool).tril(), float("-inf"))
+    w = torch.softmax(torch.cat([logits_c, logits_m], -1), -1)
+    wc = w[..., 4:]  # content tokens (sink = memory token 0 keeps its weight)
+    mass = wc.sum(-1, keepdim=True)
+    expected_diff = mass * (mv[:, 1:].mean(1)[None, :, None, None, :]
+                            - torch.einsum("bhgtm,hmd->bhgtd", wc / mass, mv[:, 1:]))
+    torch.testing.assert_close((uni - ref), expected_diff.reshape(1, 4, 3, 8).transpose(1, 2), rtol=1e-4, atol=1e-5)

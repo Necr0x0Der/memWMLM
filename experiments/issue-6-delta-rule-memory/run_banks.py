@@ -156,17 +156,29 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--whiten", action="store_true",
                    help="whiten keys and queries per head with calibration key statistics (needs centring)")
     p.add_argument("--whiten-eps", type=float, default=0.1, help="shrinkage, relative to the mean eigenvalue")
+    p.add_argument("--write", choices=("delta", "exact", "exact_beta"), default="delta",
+                   help="exact = interference-free least-squares state (2026-11-26 diagnostic); "
+                        "exact_beta = weighted by the LoRA's learned per-token beta")
+    p.add_argument("--exact-ridge", type=float, default=1e-2, help="lambda of the exact write")
     p.add_argument("--read", choices=("linear", "knn"), default="linear",
                    help="knn = uncompressed stored keys/values, joint softmax (upper bound, no delta rule)")
     p.add_argument("--knn-top-k", type=int, default=32, help="stored keys per query head/token (0 = all)")
+    p.add_argument("--knn-kernel", choices=("joint", "softmax_rope", "softmax_free", "softmax_unit", "softmax_cos", "poly"), default="joint",
+                   help="sharpness diagnostic (2026-12-01): split of the memory's joint-softmax weight")
+    p.add_argument("--knn-power", type=float, default=1.0, help="poly kernel power p")
     p.add_argument("--feature-map", type=Path, default=None,
                    help="trained FeatureMaps checkpoint (Variant 1T): delta rule on phi_k(k), read with phi_q(q)")
     p.add_argument("--extra-lora", type=Path, default=None,
                    help="with --lora: also stack this Variant 1 LoRA's q/o_proj weights (gates/beta not used)")
     p.add_argument("--lora", type=Path, default=None,
                    help="train_lora_banks.py checkpoint: application LoRA + trained gates (writes use frozen Qwen)")
+    p.add_argument("--mask-empty-slots", action="store_true",
+                   help="slotted memory (--lora with a router): read only occupied slots (2026-12-01)")
+    p.add_argument("--reader", type=Path, default=None,
+                   help="train_reader.py checkpoint (Variant R, 2026-11-30): separate reader network + per-token "
+                        "beta + SQuAD key mean; Qwen's attention does not read the memory")
     p.add_argument("--head-probe", type=Path, default=None,
-                   help="probe_head_retrieval.py JSON (calibration split) for head selection")
+                   help="probes.py head-retrieval JSON (calibration split) for head selection")
     p.add_argument("--top-heads", type=int, default=0, help="read only the K best probe heads (0 = all)")
     p.add_argument("--probe-rung", default="16")
     p.add_argument("--probe-score", choices=("maxsim", "last"), default="maxsim")
@@ -203,7 +215,9 @@ def main() -> None:
             layers=layer_subset(n_layers, args.layers),
             skip_first_token=not args.keep_first_token, center_keys=args.center_keys,
             key_expand=args.key_expand, center_queries=args.center_queries,
-            read=args.read, knn_top_k=args.knn_top_k, whiten=args.whiten, whiten_eps=args.whiten_eps,
+            read=args.read, knn_top_k=args.knn_top_k, knn_kernel=args.knn_kernel, knn_power=args.knn_power,
+            whiten=args.whiten, whiten_eps=args.whiten_eps,
+            write=args.write, exact_ridge=args.exact_ridge,
         ))
         if args.feature_map:
             if args.center_keys or args.key_expand or args.whiten:
@@ -213,6 +227,8 @@ def main() -> None:
             select_heads(memory, args)
         if args.center_keys:
             k, _, m = encode_passages(memory, tokenizer, [r["passage"] for r in calibration_rows[:256]], args)
+            if args.read == "knn":  # mean of the pre-RoPE keys (sharpness diagnostic, poly kernel)
+                k = memory.last_raw_keys
             memory.calibrate_key_mean(k, m)
     if args.lora:
         if memory is None:  # closed_book only: LoRA without memory
@@ -221,6 +237,10 @@ def main() -> None:
             memory_free.close()
         else:
             _install_lora(model, memory, args)
+    if args.reader:
+        if memory is None or args.lora or args.key_expand or args.write != "delta" or not args.center_keys:
+            raise SystemExit("--reader needs memory conditions, --center-keys, D 128 delta write and no --lora")
+        _install_reader(model, memory, args)
 
     memory_settings = {
         "rule": args.rule, "beta": args.beta, "beta_norm": args.beta_norm, "alpha": args.alpha, "gate": args.gate,
@@ -228,9 +248,16 @@ def main() -> None:
         "sink_prefix": args.sink_prefix, "key_expand": args.key_expand, "center_queries": args.center_queries,
         "feature_map": str(args.feature_map) if args.feature_map else None,
         "lora": str(args.lora) if args.lora else None,
+        "mask_empty_slots": args.mask_empty_slots,
+        "key_shift": memory.config.key_shift if memory else None,
+        "key_writer_rank": memory.key_writer.rank if memory is not None and memory.key_writer is not None else None,
+        "reader": str(args.reader) if args.reader else None,
         "extra_lora": str(args.extra_lora) if args.extra_lora else None,
         "whiten": args.whiten, "whiten_eps": args.whiten_eps if args.whiten else None,
+        "write": args.write, "exact_ridge": args.exact_ridge if args.write != "delta" else None,
         "read": args.read, "knn_top_k": args.knn_top_k if args.read == "knn" else None,
+        "knn_kernel": args.knn_kernel if args.read == "knn" else None,
+        "knn_power": args.knn_power if args.read == "knn" and args.knn_kernel == "poly" else None,
         "skip_first_token": not args.keep_first_token, "key_space": "pre_rope_k_norm_l2",
         "head_probe": str(args.head_probe) if args.head_probe else None, "top_heads": args.top_heads,
         "probe_rung": args.probe_rung, "probe_score": args.probe_score,
@@ -300,7 +327,7 @@ def select_heads(memory: DeltaMemoryQwen, args) -> None:
 
 @torch.no_grad()
 def encode_passages(memory: DeltaMemoryQwen, tokenizer, passages: list[str], args):
-    keys, values, masks, hidden = [], [], [], []
+    keys, values, masks, hidden, positions, raw = [], [], [], [], [], []
     for start in range(0, len(passages), args.write_batch_size):
         chunk = passages[start : start + args.write_batch_size]
         tokenizer.padding_side = "right"
@@ -312,11 +339,38 @@ def encode_passages(memory: DeltaMemoryQwen, tokenizer, passages: list[str], arg
         keys.append(k[:, :, m])
         values.append(v[:, :, m])
         masks.append(m[m])
+        positions.append(memory.last_positions[m])
+        if memory.config.read == "knn" and memory.last_raw_keys is not None:
+            raw.append(memory.last_raw_keys[:, :, m])
         if memory.needs_hidden:  # per-token beta / writer need the written tokens' attention inputs
             hidden.append(memory.last_hidden[:, m])
     if hidden:
         memory.last_hidden = torch.cat(hidden, 1)
+    memory.last_positions = torch.cat(positions)  # aligned with the returned (written) tokens
+    if raw:
+        memory.last_raw_keys = torch.cat(raw, 2)
     return torch.cat(keys, 2), torch.cat(values, 2), torch.cat(masks)
+
+
+_READER: list = []  # [ReaderQwen] when --reader is set (Variant R)
+
+
+def _install_reader(model, memory, args) -> None:
+    from memwmlm.models.delta_qwen import TokenBeta
+    from memwmlm.models.delta_reader import DeltaReader, ReaderQwen
+
+    ckpt = torch.load(args.reader, map_location="cpu")
+    device = next(model.parameters()).device
+    memory.key_mean = {int(i): v.to(device) for i, v in ckpt["key_mean"].items()}  # SQuAD key mean (training)
+    w = ckpt["token_beta"]["weight"]
+    memory.beta_proj = TokenBeta(*w.shape).to(device)
+    memory.beta_proj.load_state_dict(ckpt["token_beta"])
+    memory.beta_proj.requires_grad_(False)
+    reader = DeltaReader(tuple(ckpt["layer_indices"]), model.config.hidden_size, memory.num_kv_heads,
+                         memory.head_dim, int(ckpt["rank"])).to(device).eval()
+    reader.load_state_dict(ckpt["reader"])
+    reader.requires_grad_(False)
+    _READER.append(ReaderQwen(model, reader))
 
 
 _LORAS: list = []  # application LoRA modules (--lora); off while writing
@@ -337,7 +391,45 @@ def _install_lora(model, memory, args) -> None:
         _LORAS.extend(mods)
 
 
+@torch.no_grad()
+@torch.no_grad()
+def mean_hidden(model, tokenizer, texts: list[str], args, layer: int) -> torch.Tensor:
+    """Slotted memory routing input: mean residual-stream hidden state of plain Qwen at ``layer`` -> [B, X]."""
+
+    tokenizer.padding_side = "right"
+    out = []
+    for start in range(0, len(texts), args.write_batch_size):
+        batch = tokenizer(texts[start:start + args.write_batch_size], padding=True, return_tensors="pt").to(args.device)
+        h = model.model(**batch, output_hidden_states=True, use_cache=False).hidden_states[layer].float()
+        w = batch["attention_mask"].float()[..., None]
+        out.append((h * w).sum(1) / w.sum(1))
+    return torch.cat(out)
+
+
+def slotted_state(memory, tokenizer, passages: list[str], args):
+    """Slotted memory (README amendment 2026-12-01): route each passage to one slot, one state per slot.
+
+    Returns (state layer -> [K, Hkv, D, D], passage scores [P, K] (differentiable in the router), slots [P]).
+    """
+
+    router = memory.router
+    keys, values, mask = encode_passages(memory, tokenizer, passages, args)
+    scores = router(mean_hidden(memory.qwen, tokenizer, passages, args, router.layer), "passage")
+    slots = scores.argmax(-1)
+    memory.last_keys = keys  # for the reader v2 retrieval loss (training)
+    lengths = [len(tokenizer(p_)["input_ids"]) + int(args.sink_prefix) - int(memory.config.skip_first_token)
+               for p_ in passages]
+    assert sum(lengths) == keys.shape[2], (sum(lengths), keys.shape)
+    slot_of_token = torch.repeat_interleave(slots, torch.tensor(lengths, device=slots.device))
+    hidden = memory.last_hidden if memory.needs_hidden else None
+    state = memory.build_slotted_state(keys, values, slot_of_token, router.slots, hidden=hidden)
+    return state, scores, slots
+
+
 def build_state(memory, tokenizer, passages, args):
+    if getattr(memory, "router", None) is not None:
+        state, _, memory.last_slots = slotted_state(memory, tokenizer, passages, args)
+        return state
     for m in _LORAS:
         m.enabled = False  # memory is always written by frozen Qwen
     try:
@@ -423,9 +515,22 @@ def run_bank(condition, n, bank_index, bank, todo, calibration_rows, model, toke
         inputs = tokenizer(prompts[start : start + batch_size], padding=True, return_tensors="pt").to(args.device)
         if inputs["input_ids"].shape[1] > args.max_context_tokens:
             raise RuntimeError(f"{condition} N={n}: prompt exceeds --max-context-tokens")
-        context = memory.reading(state) if memory is not None else _nullcontext()
+        if _READER:  # Variant R: the reader network reads; Qwen's attention path stays off
+            context = _READER[0].reading(state)
+        else:
+            context = memory.reading(state) if memory is not None else _nullcontext()
         if query_source is not None:
             memory.read_queries = passage_read_queries(memory, tokenizer, [query_source(r) for r in rows], args)
+        read_slots = None
+        if state is not None and getattr(memory, "router", None) is not None:  # slotted memory: question picks slots
+            q_scores = memory.router(mean_hidden(model, tokenizer, prompts[start:start + batch_size], args,
+                                                 memory.router.layer), "question")
+            if args.mask_empty_slots:  # 2026-12-01: read only slots that hold a passage of this memory
+                occupied = torch.zeros(q_scores.shape[-1], dtype=torch.bool, device=q_scores.device)
+                occupied[memory.last_slots] = True
+                q_scores = q_scores.masked_fill(~occupied, float("-inf"))
+            memory.slot_weights, read_slots = q_scores.softmax(-1), q_scores.argmax(-1).tolist()
+            tokenizer.padding_side = "left"
         try:
             with context:
                 generated = model.generate(**inputs, do_sample=False, max_new_tokens=args.max_new_tokens,
@@ -434,7 +539,8 @@ def run_bank(condition, n, bank_index, bank, todo, calibration_rows, model, toke
         finally:
             if memory is not None:
                 memory.read_queries = None
-        for row, ids in zip(rows, generated[:, inputs["input_ids"].shape[1]:], strict=True):
+                memory.slot_weights = None
+        for i, (row, ids) in enumerate(zip(rows, generated[:, inputs["input_ids"].shape[1]:], strict=True)):
             prediction = tokenizer.decode(ids, skip_special_tokens=True).strip()
             exact, f1 = score_prediction(prediction, row["aliases"])
             record = {"question_id": row["question_id"], "bank": bank_index, "prediction": prediction,
@@ -443,6 +549,11 @@ def run_bank(condition, n, bank_index, bank, todo, calibration_rows, model, toke
                 cf_exact, cf_f1 = score_prediction(prediction, row["counterfactual"]["aliases"])
                 record.update({"cf_follow_exact_match": cf_exact, "cf_follow_f1": cf_f1,
                                "cf_valid": row["counterfactual"]["valid"]})
+            if read_slots is not None:
+                record["read_slot"] = read_slots[i]
+                own = [j for j, r in enumerate(bank) if r["question_id"] == row["question_id"]]
+                if own and condition in ("memory", "counterfactual_memory"):
+                    record["slot_hit"] = int(memory.last_slots[own[0]].item() == read_slots[i])
             handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
         handle.flush()
 

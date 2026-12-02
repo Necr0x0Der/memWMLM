@@ -112,7 +112,14 @@ Initial experiments inside this direction:
   Qwen's own heads + LoRA and learned per-token β reach 54 / 41 / 27 EM at
   1 / 4 / 16 passages (closed-book 20); a writer/reader on Qwen's heads
   trained only on WikiText retrieves (48.5 at one passage). Still far below
-  passages in context, and not useful at 64 passages;*
+  passages in context, and not useful at 64 passages. Update (2026-12-02):
+  trained on SQuAD only, a separate reader that starts from Qwen's own
+  query plus 16 routed delta-rule slots reaches 57.5 / 45.6 / 32.3 / 21.6
+  EM at 1 / 4 / 16 / 64 passages, above plain Qwen (17.1) at every size.
+  The remaining gap to context is the linear read. It lacks the sharp,
+  positional selection that softmax attention gives, and Qwen relies on
+  an attention sink inside the memory. Next candidate: routing plus a
+  small per-passage softmax store (a hybrid);*
 - RAG/full-context baselines with matched corpus, top-k, and prompt.
 
 Important caveats:

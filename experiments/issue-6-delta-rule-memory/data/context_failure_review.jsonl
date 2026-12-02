@@ -1,0 +1,64 @@
+{"question_id": "bb_1767", "label": "scoring_miss", "gold_span_wrong": false, "prediction": "Offer"}
+{"question_id": "bb_2616", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Renewable energy."}
+{"question_id": "bb_4898", "label": "scoring_miss", "gold_span_wrong": false, "prediction": "Treble clef"}
+{"question_id": "bb_604", "label": "passage_not_answering", "gold_span_wrong": false, "prediction": "natural rubber"}
+{"question_id": "bb_6145", "label": "passage_not_answering", "gold_span_wrong": true, "prediction": "Land Value Tax"}
+{"question_id": "bt_3058", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Green"}
+{"question_id": "bt_3601", "label": "scoring_miss", "gold_span_wrong": false, "prediction": "foot-and-mouth disease"}
+{"question_id": "dpql_1443", "label": "scoring_miss", "gold_span_wrong": false, "prediction": "Fleming"}
+{"question_id": "dpql_962", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Row, Peterson and Company."}
+{"question_id": "jp_1039", "label": "passage_not_answering", "gold_span_wrong": true, "prediction": "Couzens"}
+{"question_id": "jp_4224", "label": "scoring_miss", "gold_span_wrong": false, "prediction": "Tet"}
+{"question_id": "jp_934", "label": "scoring_miss", "gold_span_wrong": true, "prediction": "George"}
+{"question_id": "odql_11056", "label": "scoring_miss", "gold_span_wrong": false, "prediction": "Trinity"}
+{"question_id": "odql_13755", "label": "scoring_miss", "gold_span_wrong": false, "prediction": "ICRC"}
+{"question_id": "odql_13795", "label": "scoring_miss", "gold_span_wrong": true, "prediction": "Rendell"}
+{"question_id": "odql_2243", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Chile Pine"}
+{"question_id": "odql_272", "label": "reading_failure", "gold_span_wrong": false, "prediction": "T. Kirk"}
+{"question_id": "odql_2992", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Trotter"}
+{"question_id": "odql_3435", "label": "scoring_miss", "gold_span_wrong": false, "prediction": "The Pritzker Prize is awarded for honoring a living architect or architects whose built work demonstrates a combination of talent, vision, and commitment, producing consistent and significant"}
+{"question_id": "odql_7409", "label": "scoring_miss", "gold_span_wrong": false, "prediction": "Portland"}
+{"question_id": "odql_8930", "label": "passage_not_answering", "gold_span_wrong": false, "prediction": "The Post."}
+{"question_id": "odql_9121", "label": "scoring_miss", "gold_span_wrong": false, "prediction": "Idris"}
+{"question_id": "qb_10019", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Cambridge"}
+{"question_id": "qb_1538", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Idaho"}
+{"question_id": "qb_5224", "label": "scoring_miss", "gold_span_wrong": false, "prediction": "Ward"}
+{"question_id": "qb_8177", "label": "passage_not_answering", "gold_span_wrong": true, "prediction": "Ronald Reagan"}
+{"question_id": "qf_2590", "label": "reading_failure", "gold_span_wrong": false, "prediction": "A. S. Byatt"}
+{"question_id": "qf_3156", "label": "reading_failure", "gold_span_wrong": true, "prediction": "Ian and Janet Tough"}
+{"question_id": "qg_1914", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Vernon Richards"}
+{"question_id": "qg_2852", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Dilbert"}
+{"question_id": "qw_11025", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Attica"}
+{"question_id": "qw_11383", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Burkina Faso"}
+{"question_id": "qw_12256", "label": "scoring_miss", "gold_span_wrong": false, "prediction": "northern coast"}
+{"question_id": "qw_12472", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Rose Edith Crowley"}
+{"question_id": "qw_180", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Moko"}
+{"question_id": "qw_2611", "label": "scoring_miss", "gold_span_wrong": false, "prediction": "Rügen, the German mainland."}
+{"question_id": "qw_3163", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Baseball"}
+{"question_id": "qw_3826", "label": "reading_failure", "gold_span_wrong": false, "prediction": "five of the ringed pheasant"}
+{"question_id": "qw_4781", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Seven Wonders of the World."}
+{"question_id": "qw_7195", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Chris O'Donnell"}
+{"question_id": "qz_1918", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Roger Peterson"}
+{"question_id": "qz_2384", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Helena Bonham Carter."}
+{"question_id": "qz_2594", "label": "reading_failure", "gold_span_wrong": false, "prediction": "George W. Trendle"}
+{"question_id": "qz_726", "label": "passage_not_answering", "gold_span_wrong": false, "prediction": "Lee Ingleby"}
+{"question_id": "sfq_10974", "label": "scoring_miss", "gold_span_wrong": false, "prediction": "Herbert Kitchener"}
+{"question_id": "sfq_11549", "label": "reading_failure", "gold_span_wrong": false, "prediction": "England"}
+{"question_id": "sfq_14777", "label": "passage_not_answering", "gold_span_wrong": false, "prediction": "DI Allen"}
+{"question_id": "sfq_16558", "label": "reading_failure", "gold_span_wrong": false, "prediction": "The Heart of Midlothian"}
+{"question_id": "sfq_17004", "label": "reading_failure", "gold_span_wrong": false, "prediction": "The Strait of Malacca."}
+{"question_id": "sfq_18225", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Random House."}
+{"question_id": "sfq_189", "label": "reading_failure", "gold_span_wrong": false, "prediction": "August 24"}
+{"question_id": "sfq_19513", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Yorkshire"}
+{"question_id": "sfq_23289", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Thackeray"}
+{"question_id": "sfq_23310", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Bergen County, New Jersey."}
+{"question_id": "sfq_23929", "label": "reading_failure", "gold_span_wrong": false, "prediction": "An omnivore."}
+{"question_id": "sfq_5157", "label": "reading_failure", "gold_span_wrong": false, "prediction": "FitzRoy"}
+{"question_id": "sfq_5378", "label": "reading_failure", "gold_span_wrong": false, "prediction": "United States Navy."}
+{"question_id": "sfq_6880", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Ted"}
+{"question_id": "sfq_8023", "label": "reading_failure", "gold_span_wrong": false, "prediction": "1997"}
+{"question_id": "sfq_93", "label": "reading_failure", "gold_span_wrong": false, "prediction": "Walter Matthau"}
+{"question_id": "sfq_9883", "label": "scoring_miss", "gold_span_wrong": false, "prediction": "CGC"}
+{"question_id": "tb_343", "label": "reading_failure", "gold_span_wrong": false, "prediction": "John D. Rockefeller"}
+{"question_id": "tc_217", "label": "reading_failure", "gold_span_wrong": true, "prediction": "Kibo"}
+{"question_id": "tc_2699", "label": "scoring_miss", "gold_span_wrong": false, "prediction": "La Môme Piaf"}

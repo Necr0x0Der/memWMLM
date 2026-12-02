@@ -67,6 +67,21 @@ class DeltaMemoryConfig:
     # calibrate_key_mean() (which then also estimates W). Spreads keys over all dims.
     whiten: bool = False
     whiten_eps: float = 0.1
+    # Interference diagnostic (2026-11-26): "delta" = one delta-rule pass over the tokens (default);
+    # "exact" = ridge least-squares state S = K^T (K K^T + lambda I)^-1 V over all written keys (the delta
+    # rule run to convergence from S = 0: no token's write overwrites another's, as far as the key space
+    # allows); "exact_beta" = the same with each token weighted by the learned per-token beta.
+    write: str = "delta"
+    exact_ridge: float = 1e-2
+    # Order in the keys (2026-12-01, run 1): stored key k'_t = k_t + key_shift * (k_{t-1} - mean), i.e. after
+    # centring c'_t = c_t + key_shift * c_{t-1} (previous written token of the same passage; 0 for the first).
+    key_shift: float = 0.0
+    # Sharpness diagnostic (2026-12-01): "joint" = one softmax over context + memory (default). Otherwise the
+    # memory's total weight per query is that of the joint softmax (positional keys, all stored tokens), and only
+    # its split among the stored tokens changes: "softmax_free" = softmax of Qwen's pre-RoPE scores (no positions);
+    # "poly" = (1 + cos(q_pre, k_pre - key mean))^knn_power (position-free, the linear memory's key space).
+    knn_kernel: str = "joint"
+    knn_power: float = 1.0
 
 
 def prepend_sink(input_ids: Tensor, attention_mask: Tensor, sink_id: int) -> tuple[Tensor, Tensor]:
@@ -143,6 +158,19 @@ class DeltaMemoryQwen:
         # Step B (2026-11-25): trainable writer (``WriterLoRA``) -> written keys/values are computed from the
         # captured attention inputs with Qwen's k/v projections + a low-rank update (Qwen's own pass unchanged).
         self.writer: nn.Module | None = None
+        # Reader v2 (2026-11-30): ``QueryReader``; if set it replaces the gated V1 read (same linear read of S,
+        # queries = Qwen's own pre-RoPE query + trained corrections, two hops, match-dependent gate).
+        self.query_reader: nn.Module | None = None
+        # Slotted memory (2026-12-01): if set, states are per slot ([K, Hkv, D, D] shared, or [B, K, Hkv, D, D]
+        # per row) and the reader's linear read is sum_k w[b, k] * read(q, S_k); ``slot_weights`` [B, K].
+        self.slot_weights: Tensor | None = None
+        # Learned key writer (2026-12-01, run 2): ``KeyWindowWriter``; stored key += low-rank map of the
+        # attention inputs of the token and the 3 tokens before it (same passage). Values stay Qwen's.
+        self.key_writer: nn.Module | None = None
+        # Position of each captured token among its passage's written tokens ([B*T]; set by capture_passages,
+        # concatenated over chunks by the experiment's encode_passages); used by key_shift / key_writer.
+        self.last_positions: Tensor | None = None
+        self.last_raw_keys: Tensor | None = None  # pre-RoPE keys [L, Hkv, B*T, D] of the last knn capture
         self._captures: dict[int, _Capture] = {}
         self._originals: dict[int, Callable] = {}
         for index in self.layer_indices:
@@ -152,7 +180,7 @@ class DeltaMemoryQwen:
 
     @property
     def needs_hidden(self) -> bool:
-        return self.beta_proj is not None or self.writer is not None
+        return self.beta_proj is not None or self.writer is not None or self.key_writer is not None
 
     # ------------------------------------------------------------------ modes
     @contextmanager
@@ -195,15 +223,18 @@ class DeltaMemoryQwen:
         if self.config.skip_first_token:
             first = mask.float().argmax(dim=1)
             mask[torch.arange(mask.shape[0]), first] = False
+        self.last_positions = (mask.long().cumsum(dim=1) - 1).reshape(-1)  # index among written tokens
         keys = torch.stack([torch.cat(captures[i].keys, dim=0) for i in self.layer_indices])
         values = torch.stack([torch.cat(captures[i].values, dim=0) for i in self.layer_indices])
         if self.needs_hidden:
             hidden = torch.stack([torch.cat(captures[i].hidden, dim=0) for i in self.layer_indices])  # [L, B, T, X]
             self.last_hidden = hidden.reshape(hidden.shape[0], -1, hidden.shape[-1])
+        L, B, H, T, D = keys.shape
+        if self.config.read == "knn":
+            self.last_raw_keys = keys.permute(0, 2, 1, 3, 4).reshape(L, H, B * T, D)
         if self.config.read == "knn" if rope is None else rope:
             keys = self._rope_right_aligned(keys, attention_mask)
         # [L, B, Hkv, T, D] -> [L, Hkv, B*T, D]
-        L, B, H, T, D = keys.shape
         keys = keys.permute(0, 2, 1, 3, 4).reshape(L, H, B * T, D)
         values = values.permute(0, 2, 1, 3, 4).reshape(L, H, B * T, D)
         return keys, values, mask.reshape(B * T)
@@ -247,7 +278,7 @@ class DeltaMemoryQwen:
     def build_state(
         self, keys: Tensor, values: Tensor, mask: Tensor,
         initial: dict[int, Tensor] | None = None, total_tokens: int | None = None,
-        hidden: Tensor | None = None,
+        hidden: Tensor | None = None, keys_ready: bool = False,
     ) -> dict[int, Tensor]:
         """Write captured keys/values (``[L, Hkv, N, D]``) into per-layer states.
 
@@ -261,9 +292,18 @@ class DeltaMemoryQwen:
                 raise ValueError("knn memory is built in one call")
             # raw k_norm-ed, right-aligned RoPE keys (capture_passages): softmax is invariant
             # to a shared key offset, and the scaling expects Qwen's key scale (no centring / L2)
+            if self.config.knn_kernel != "joint":  # sharpness diagnostic: also the pre-RoPE keys
+                raw, pos = self.last_raw_keys, self.last_positions
+                if raw is None or raw.shape[2] != keys.shape[2] or pos is None or pos.shape[0] != keys.shape[2]:
+                    raise RuntimeError("knn_kernel needs last_raw_keys / last_positions aligned with the keys")
+                sink = pos.to(mask.device)[mask] == 0  # each passage's first written token: an attention sink
+                return {index: (keys[n][:, mask], values[n][:, mask], raw[n][:, mask], sink)
+                        for n, index in enumerate(self.layer_indices)}
             return {index: (keys[n][:, mask], values[n][:, mask]) for n, index in enumerate(self.layer_indices)}
         if self.feature_maps is not None:
             return self.build_feature_state(keys[:, :, mask], values[:, :, mask])
+        if (self.config.key_shift or self.key_writer is not None) and not keys_ready:
+            keys = self.prepare_keys(keys, hidden)
         if self.needs_hidden:
             if hidden is None:
                 raise ValueError("beta_proj / writer need the written tokens' hidden states (capture_passages -> last_hidden)")
@@ -273,10 +313,33 @@ class DeltaMemoryQwen:
                 raise ValueError("writer supports the linear delta-rule read only")
             keys, values = self.writer(hidden)  # [L, Hkv, T, D] for the written tokens only
             mask = torch.ones(keys.shape[2], dtype=torch.bool, device=keys.device)
-        if self.beta_logits is None and self.beta_proj is None and self.writer is None:
+        if self.beta_logits is None and self.beta_proj is None and self.writer is None and self.key_writer is None:
             with torch.no_grad():
                 return self._build_plain(keys, values, mask, initial, total_tokens)
         return self._build_plain(keys, values, mask, initial, total_tokens, hidden)
+
+    def prepare_keys(self, keys: Tensor, hidden: Tensor | None = None) -> Tensor:
+        """Key shift / learned key writer on captured keys ``[L, Hkv, T, D]`` (all captured tokens, before the
+        write mask); returns uncentred keys, so the write's centring gives c_t + shift * c_{t-1} (+ writer)."""
+
+        pos = self.last_positions
+        if pos is None or pos.shape[0] != keys.shape[2]:
+            raise RuntimeError("key_shift / key_writer need last_positions aligned with the captured keys")
+        if self.writer is not None or self.config.write != "delta" or self.config.key_expand or self.config.whiten:
+            raise ValueError("key_shift / key_writer support the plain D 128 delta write only")
+        keys = keys.float()
+        pos = pos.to(keys.device)
+        if self.config.key_shift:
+            if not self.config.center_keys or self.key_mean is None:
+                raise RuntimeError("key_shift needs center_keys and calibrate_key_mean() first")
+            mean = torch.stack([self.key_mean[i] for i in self.layer_indices]).to(keys)[:, :, None]
+            prev = F.pad(keys[:, :, :-1] - mean, (0, 0, 1, 0))  # token t-1 at position t
+            keys = keys + self.config.key_shift * prev * (pos >= 1).to(keys)[None, None, :, None]
+        if self.key_writer is not None:
+            if hidden is None:
+                raise ValueError("key_writer needs the captured attention inputs")
+            keys = keys + self.key_writer(hidden, pos)
+        return keys
 
     def _build_plain(self, keys, values, mask, initial, total_tokens, hidden=None) -> dict[int, Tensor]:
         keys = keys[:, :, mask].float()
@@ -291,6 +354,10 @@ class DeltaMemoryQwen:
                 raise RuntimeError("whiten=True requires center_keys and calibrate_key_mean() first")
             w = torch.stack([self.key_whiten[i] for i in self.layer_indices]).to(keys)
             keys = torch.einsum("lhtd,lhed->lhte", keys, w)
+        if self.config.write != "delta":
+            if initial is not None:
+                raise ValueError("exact writes are built in one call")
+            return self._build_exact(keys, values, hidden)
         if self.config.key_expand:
             return self._build_expanded(keys, values, initial, total_tokens, hidden)
         keys = F.normalize(keys, dim=-1)
@@ -322,6 +389,34 @@ class DeltaMemoryQwen:
                 beta=beta, alpha=self.config.alpha, rule=self.config.rule,
             )
         return {index: state[n] for n, index in enumerate(self.layer_indices)}
+
+    def _build_exact(self, keys: Tensor, values: Tensor, hidden=None) -> dict[int, Tensor]:
+        """Interference-free write (``write="exact"`` / ``"exact_beta"``) of centred keys ``[L, Hkv, T, D]``.
+
+        Keys get the same map as the delta write (DPFP if ``key_expand``, then L2 norm). With token weights
+        w (1, or the learned beta), S minimises sum_t w_t |S^T k_t - v_t|^2 + lambda |S|^2, computed in the
+        dual form S = A^T (A A^T + lambda I)^-1 (sqrt(w) V), A = sqrt(w) K (a T x T solve per head).
+        """
+
+        cfg = self.config
+        if cfg.write not in ("exact", "exact_beta"):
+            raise ValueError(f"unknown write {cfg.write!r}")
+        weights = None
+        if cfg.write == "exact_beta":
+            if self.beta_proj is None:
+                raise ValueError("write='exact_beta' needs the learned per-token beta (beta_proj)")
+            weights = self.beta_proj(hidden).float()  # [L, Hkv, T]
+        out = {}
+        for n, index in enumerate(self.layer_indices):
+            k = dpfp(keys[n], cfg.key_expand) if cfg.key_expand else keys[n]
+            k, v = F.normalize(k, dim=-1), values[n].float()
+            if weights is not None:
+                root = weights[n].clamp_min(0).sqrt()[..., None]
+                k, v = k * root, v * root
+            gram = k @ k.transpose(-1, -2)
+            eye = torch.eye(gram.shape[-1], device=gram.device, dtype=gram.dtype)
+            out[index] = k.transpose(-1, -2) @ torch.linalg.solve(gram + cfg.exact_ridge * eye, v)
+        return out
 
     def build_feature_state(self, keys: Tensor, values: Tensor) -> dict[int, Tensor]:
         """Delta-rule write of ``phi_k(k)`` -> v per layer (differentiable; used in training)."""
@@ -439,14 +534,22 @@ class DeltaMemoryQwen:
                 q_read = fixed[:, :, None, :].expand_as(q_pre)
             if (owner.mode == "read" and owner.config.read == "knn" and owner.state is not None
                     and index in owner.state):
-                mem_k, mem_v = owner.state[index]
+                mem_k, mem_v = owner.state[index][:2]
                 q_mem = query_states
                 if owner.read_queries is not None:  # rotate to the reading token's position, like its own query
                     q_mem, _ = mq.apply_rotary_pos_emb(q_read, k_pre, cos, sin)
-                attn_output = joint_memory_attention(
-                    query_states, key_states, value_states, attention_mask, q_mem, mem_k, mem_v,
-                    attention.scaling, owner.config.knn_top_k, owner.config.knn_chunk,
-                )  # [B, T, H, D]
+                if owner.config.knn_kernel != "joint":
+                    mean = owner.key_mean[index] if owner.key_mean is not None else None
+                    attn_output = fixed_mass_memory_attention(
+                        query_states, key_states, value_states, attention_mask, q_mem, mem_k, mem_v,
+                        attention.scaling, q_read, owner.state[index][2], owner.state[index][3], mean,
+                        owner.config.knn_kernel, owner.config.knn_power,
+                    )
+                else:
+                    attn_output = joint_memory_attention(
+                        query_states, key_states, value_states, attention_mask, q_mem, mem_k, mem_v,
+                        attention.scaling, owner.config.knn_top_k, owner.config.knn_chunk,
+                    )  # [B, T, H, D]
                 if owner.record is not None:  # distillation target: what memory adds to the plain output
                     plain, _ = interface(
                         attention, query_states, key_states, value_states, attention_mask,
@@ -463,7 +566,20 @@ class DeltaMemoryQwen:
             )  # [B, T, H, D]
 
             if owner.mode == "read" and owner.state is not None and index in owner.state:
-                attn_output = attn_output + owner._read(index, q_read).to(attn_output.dtype)
+                if owner.query_reader is not None:
+                    state = owner.state[index]
+
+                    def read(q, state=state):
+                        if owner.slot_weights is not None:
+                            return owner._slot_read(index, q, state)
+                        if owner.config.key_expand and torch.is_grad_enabled() and state.dim() == 4:
+                            return _checkpoint(lambda q_, s_: owner._linear_read(index, q_, s_), q, state)
+                        return owner._linear_read(index, q, state)
+
+                    added = owner.query_reader(index, hidden_states, q_read, read)
+                else:
+                    added = owner._read(index, q_read)
+                attn_output = attn_output + added.to(attn_output.dtype)
 
             attn_output = attn_output.reshape(*input_shape, -1).contiguous()
             return attention.o_proj(attn_output), attn_weights
@@ -489,6 +605,37 @@ class DeltaMemoryQwen:
         if isinstance(gate, Tensor):
             gate = gate.view(1, -1, 1, 1)
         return (gate * read).transpose(1, 2)  # [B, T, H, D]
+
+    def _slot_read(self, index: int, q_pre: Tensor, state: Tensor) -> Tensor:
+        """Slot-weighted linear read (plain D 128 keys) -> [B, H, T, D]; state [K, Hkv, D, D] or [B, K, Hkv, D, D]."""
+
+        if self.config.key_expand or self.config.center_queries or self.config.whiten:
+            raise ValueError("the slotted read supports plain D 128 keys only")
+        queries = F.normalize(q_pre.float(), dim=-1)
+        b, h, t, k = queries.shape
+        grouped = queries.view(b, h // self.groups, self.groups, t, k)
+        spec = "bhgtk,bshkv->bshgtv" if state.dim() == 5 else "bhgtk,shkv->bshgtv"
+        read = torch.einsum(spec, grouped, state)  # [B, K, Hkv, G, T, D]
+        read = torch.einsum("bs,bshgtv->bhgtv", self.slot_weights.to(read), read)
+        return read.reshape(b, h, t, -1)
+
+    def build_slotted_state(self, keys: Tensor, values: Tensor, slot_of_token: Tensor, slots: int,
+                            hidden: Tensor | None = None) -> dict[int, Tensor]:
+        """One delta-rule state per slot from the written tokens (``slot_of_token`` [T]) -> layer -> [K, Hkv, D, D]."""
+
+        ready = bool(self.config.key_shift or self.key_writer is not None)
+        if ready:  # once for all tokens (the shift / window must not cross into other slots' passages)
+            keys = self.prepare_keys(keys, hidden)
+        per_slot = []
+        for k in range(slots):
+            mask = slot_of_token == k
+            if mask.any():
+                per_slot.append(self.build_state(keys, values, mask, hidden=hidden, keys_ready=ready))
+            else:
+                per_slot.append(None)
+        template = next(s for s in per_slot if s is not None)
+        return {index: torch.stack([s[index] if s is not None else torch.zeros_like(template[index])
+                                    for s in per_slot]) for index in self.layer_indices}
 
     def _linear_read(self, index: int, q_pre: Tensor, state: Tensor) -> Tensor:
         """Ungated linear read -> [B, H, T, D]."""
@@ -537,6 +684,31 @@ class TokenBeta(nn.Module):
 
     def forward(self, hidden: Tensor) -> Tensor:  # [L, T, X] -> [L, Hkv, T]
         return torch.sigmoid(torch.einsum("ltx,lhx->lht", hidden.float(), self.weight) + self.bias[:, :, None])
+
+
+class KeyWindowWriter(nn.Module):
+    """Learned key writer (2026-12-01, run 2): per layer, key update = s * U z_t, z_t = sum_{j<window} D_j x_{t-j}
+    (x = attention input; terms with t-j before the passage's first written token dropped), U [Hkv*D, r] zero-init
+    (starts as the plain memory), s = 2. A learned width-4 short convolution as in DeltaNet, low rank."""
+
+    def __init__(self, n_layers: int, n_kv_heads: int, head_dim: int, hidden_size: int, rank: int = 32,
+                 window: int = 4) -> None:
+        super().__init__()
+        self.heads, self.dim, self.rank, self.window, self.scale = n_kv_heads, head_dim, rank, window, 2.0
+        self.down = nn.Parameter(torch.empty(n_layers, window * rank, hidden_size))
+        for n in range(n_layers):
+            nn.init.kaiming_uniform_(self.down.data[n], a=5 ** 0.5)
+        self.up = nn.Parameter(torch.zeros(n_layers, n_kv_heads * head_dim, rank))
+
+    def forward(self, hidden: Tensor, positions: Tensor) -> Tensor:  # [L, T, X], [T] -> [L, Hkv, T, D]
+        L, T, _ = hidden.shape
+        y = torch.einsum("ltx,lrx->ltr", hidden.float(), self.down).view(L, T, self.window, self.rank)
+        z = y[:, :, 0]
+        for j in range(1, self.window):
+            shifted = F.pad(y[:, :-j, j], (0, 0, j, 0))  # D_j x_{t-j} at position t
+            z = z + shifted * (positions >= j).to(z)[None, :, None]
+        out = self.scale * torch.einsum("ltr,lor->lto", z, self.up)
+        return out.view(L, T, self.heads, self.dim).permute(0, 2, 1, 3)
 
 
 class FeatureMaps(nn.Module):
@@ -599,7 +771,7 @@ def whitening_matrix(centred: Tensor, eps: float) -> Tensor:
 
 def null_state(states: dict[int, Tensor]) -> dict[int, Tensor]:
     if states and isinstance(next(iter(states.values())), tuple):  # knn memory: empty = plain Qwen
-        return {index: (k[:, :0], v[:, :0]) for index, (k, v) in states.items()}
+        return {index: tuple(x[:, :0] if x.dim() > 1 else x[:0] for x in kv) for index, kv in states.items()}
     return {index: torch.zeros_like(value) for index, value in states.items()}
 
 
@@ -656,6 +828,68 @@ def joint_memory_attention(
     weights = torch.softmax(torch.cat([logits_c, logits_m], dim=-1), dim=-1)
     out = torch.einsum("bhgts,bhsd->bhgtd", weights[..., :s], value.float())
     out = out + torch.einsum("bhgtk,bhgtkd->bhgtd", weights[..., s:], v_mem)
+    return out.reshape(b, h, t, d).transpose(1, 2)
+
+
+def fixed_mass_memory_attention(
+    query: Tensor, key: Tensor, value: Tensor, attention_mask: Tensor | None,
+    q_mem: Tensor, mem_k: Tensor, mem_v: Tensor, scaling: float,
+    q_pre: Tensor, raw_k: Tensor, sink: Tensor, key_mean: Tensor | None, kernel: str, power: float,
+) -> Tensor:
+    """Sharpness diagnostic (2026-12-01): joint softmax over context + all stored tokens (positional keys) gives
+    the context weights, the weight of each passage's sink token (first written token, ``sink`` [M] bool; kept
+    as is: Qwen's no-op) and the total weight of the content tokens, which is then split among them by
+    ``kernel`` ("softmax_rope" = unchanged, "softmax_free" = softmax of pre-RoPE scores, "poly" =
+    (1 + cos(q_pre, raw_k - key_mean))^power, normalised). Stored ``raw_k`` = pre-RoPE keys ``[Hkv, M, D]``.
+    Returns ``[B, T, H, D]``."""
+
+    b, h, t, d = query.shape
+    hkv, s = key.shape[1], key.shape[2]
+    g = h // hkv
+    q = query.float().view(b, hkv, g, t, d)
+    logits_c = torch.einsum("bhgtd,bhsd->bhgts", q, key.float()) * scaling
+    if attention_mask is None:
+        causal = torch.ones(t, s, dtype=torch.bool, device=query.device).tril(s - t)
+        logits_c = logits_c.masked_fill(~causal, float("-inf"))
+    elif attention_mask.dtype == torch.bool:
+        logits_c = logits_c.masked_fill(~attention_mask[:, :, None, :, :s], float("-inf"))
+    else:
+        logits_c = logits_c + attention_mask[:, :, None, :, :s].float()
+    qm = q_mem.float().view(b, hkv, g, t, d)
+    logits_m = torch.einsum("bhgtd,hmd->bhgtm", qm, mem_k.float()) * scaling
+    weights = torch.softmax(torch.cat([logits_c, logits_m], dim=-1), dim=-1)
+    w_c, w_m = weights[..., :s], weights[..., s:]
+    content = ~sink
+    w_sink = w_m * sink.to(w_m)
+    w_m = w_m * content.to(w_m)
+    mass = w_m.sum(-1, keepdim=True)
+    neg = torch.zeros_like(content, dtype=torch.float32).masked_fill(sink, float("-inf"))  # content tokens only
+    qp = q_pre.float().view(b, hkv, g, t, d)
+    if kernel == "softmax_rope":
+        split = w_m / mass.clamp_min(1e-30)
+    elif kernel == "softmax_free":
+        split = torch.softmax(torch.einsum("bhgtd,hmd->bhgtm", qp, raw_k.float()) * scaling + neg, dim=-1)
+    elif kernel in ("softmax_unit", "softmax_cos"):
+        if key_mean is None:
+            raise RuntimeError("softmax_unit needs the calibrated key mean (center_keys)")
+        centred = raw_k.float() - key_mean.float()[:, None, :]
+        if kernel == "softmax_unit":  # key lengths removed (centred keys rescaled to their mean length)
+            k = F.normalize(centred, dim=-1) * centred.norm(dim=-1, keepdim=True).mean(1, keepdim=True)
+            split = torch.softmax(torch.einsum("bhgtd,hmd->bhgtm", qp, k) * scaling + neg, dim=-1)
+        else:  # the linear memory's score (cosine of query and centred key), sharpened: softmax(power * cos)
+            c = torch.einsum("bhgtd,hmd->bhgtm", F.normalize(qp, dim=-1), F.normalize(centred, dim=-1))
+            split = torch.softmax(power * c + neg, dim=-1)
+    elif kernel == "poly":
+        if key_mean is None:
+            raise RuntimeError("poly kernel needs the calibrated key mean (center_keys)")
+        k = F.normalize(raw_k.float() - key_mean.float()[:, None, :], dim=-1)
+        c = torch.einsum("bhgtd,hmd->bhgtm", F.normalize(qp, dim=-1), k)
+        f = (1.0 + c).clamp_min(0.0) ** power * content.to(c)
+        split = f / f.sum(-1, keepdim=True).clamp_min(1e-30)
+    else:
+        raise ValueError(f"unknown knn_kernel {kernel!r}")
+    out = torch.einsum("bhgts,bhsd->bhgtd", w_c, value.float())
+    out = out + torch.einsum("bhgtm,hmd->bhgtd", w_sink + mass * split, mem_v.float())
     return out.reshape(b, h, t, d).transpose(1, 2)
 
 

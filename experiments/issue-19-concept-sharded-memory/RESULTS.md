@@ -8,7 +8,7 @@ evaluation run: `README.md`, `choices.json`. Full tables: `analysis_seed0.md`, `
 ## Answer
 
 The pre-declared success criteria are **met**, but the decomposition says the gain comes from splitting the corpus
-into **small states and reading one of them**, not from grouping passages by concept, and concept routing with
+into **small states and reading the right one**, not from grouping passages by concept, and concept routing with
 spaCy mentions and Qwen mention keys is **worse than BM25 text routing** on this benchmark.
 
 Setting: Qwen3-1.7B frozen, PR #15 Variant 1 reader (per-token-beta LoRA, retrained here), TriviaQA fact passages,
@@ -55,9 +55,12 @@ questions in any cell (PR #15 saw the same: the reader does not repeat swapped a
 | C.K - P.T (concept index vs BM25 passages) | -7.3 [-9.2, -5.5] | -9.4 [-11.6, -7.2] | -10.7 [-13.1, -8.5] | -12.2 [-14.6, -9.7] | -13.3 [-17.2, -9.6] |
 | P.K - C.K (no sharing vs concept nodes, same routing) | -0.2 [-1.3, +0.9] | +0.5 [-0.8, +1.8] | +0.0 [-1.6, +1.6] | +0.9 [-1.0, +2.7] | -1.2 [-3.9, +1.6] |
 
-1. **Partition into small states is what removes the collapse of the global state.** Any layout with small states
-   that is read through the right state (R.OK, C.OK, P.O) stays at 43-54 EM at every size; one global state falls
-   from 27.1 to 0.0 as the corpus grows.
+1. **Partition into small states removes the collapse of the global state, provided the right state is read.** The
+   cells R.OK, C.OK and P.O are given the state that holds the gold passage (an oracle: the routing is told where it
+   is). They stay at 53-54 EM for 16 passages; at 4,342 passages the one-passage state still gives 54.5, while the
+   shared concept and random states give 42.4 and 39.1 (hub states grow large). With real routing the same layouts
+   give 43.5 -> 29.3 (C.K, concept keys) and 50.8 -> 42.6 (P.T, BM25) from 16 to 4,342 passages. One global state
+   falls from 27.1 to 0.0 as the corpus grows.
 2. **Concept grouping adds little over random grouping.** C.OK - R.OK is within +-1 at M <= 256 and +2.9 / +3.3 at
    M = 1,024 / global (CI excludes 0 only at 1,024; seeds 1 and 2 give +1.5 / +2.6 and +2.1 / +4.9). The C.O and R.O
    cells (oracle: smallest state holding the gold passage) are almost identical to P.O because that state is nearly
@@ -136,8 +139,9 @@ Seeds 0 / 1 / 2, same locked choices. Absolute levels move by up to 4 points wit
 ## What this supports and does not support
 
 Supported (this setup, Qwen3-1.7B, TriviaQA passages, one reader recipe, k = 1):
-- Splitting a corpus into small delta states and reading the right one keeps the small-bank level (43-54 EM)
-  at corpus sizes where one global state collapses; the gain is content-specific.
+- Splitting a corpus into small delta states keeps much of the small-bank level at corpus sizes where one global
+  state collapses, but the level depends on reading the right state: with the right state given (oracle) 39-54 EM,
+  with real routing 29-43 EM at 4,342 passages (concept keys 29.3, BM25 42.6); the gain is content-specific.
 - The two effects raised in #18 behave separably here: state-size-dependent interference (point 3) and a roughly
   constant routing loss (point 4). Partitioning removes the first; it does not touch the second. This is a statement
   about this experiment, not a proof that the two are independent causes.

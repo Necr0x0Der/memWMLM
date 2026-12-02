@@ -245,3 +245,17 @@ Experiment: `experiments/issue-6-delta-rule-memory/` (`RESULTS.md` "Answer" and 
 - Frozen-read sanity checks: storage works (near-lossless with whitened + DPFP keys up to 64 passages); the untrained linear read cannot pick the answer out of a passage.
 
 **Decision (forward, open):** a trained delta-rule read is a working memory for a few passages, not a factual store. Building on it needs: scaling past 16–64 passages, a V2 reader that does not damage closed-book recall, more seeds and Qwen3-4B.
+
+## 2026-12-02 — Issue #6 follow-up: what limits the delta-rule read; slotted memory (adds to the 2026-11-26 entry)
+
+Experiment: `experiments/issue-6-delta-rule-memory/` (`RESULTS.md` "Update 2026-12-02" and the follow-up sections from 2026-11-26; every step pre-registered as a dated `README.md` amendment). Qwen3-1.7B, banks of N TriviaQA passages (1,024 eval questions), one seed. Trained only on SQuAD (no TriviaQA in training, calibration or selection).
+
+- **The read, not the write, limits memory.** A lossless (least-squares) write gives no gain at the primary point (D 4,096, N 1: −1.7 [−4.7, +1.4]) and does not slow the drop with N.
+- **A separate reader must start from Qwen's own query.** One with queries learned from scratch (Variant R) learned a content-free prior. One starting from Qwen's query (reader v2) equals a SQuAD-trained LoRA + β control (59.0 / 39.8 / 25.0 / 11.2 at N 1 / 4 / 16 / 64) at N 1–16 and keeps closed-book recall.
+- **Slots fix part of the drop with N.** 16 delta-rule slots (same size as one D 4,096 state) with learned routing, plus an empty-slot mask at read, give 57.5 / 45.6 / 32.3 / 21.6. That is better than one state at N 4–64 (+5 to +6, CIs > 0) and above plain Qwen (17.1) at every N. It is the best memory without TriviaQA training. Routing (72–81% right at N ≥ 4) is the main remaining loss there.
+- **The gap to context at N 1 (~13 EM) is the linear read.**
+  - Order in the keys (key shift) and learned keys (width-4 key network) give no gain; the learned keys overfit SQuAD.
+  - A no-training diagnostic over an uncompressed store gives 68.3 for Qwen's own read. Removing positions costs 8.3, and removing key lengths another 10.5. A linear-like kernel loses ~47; a degree-2 polynomial is no better.
+  - Qwen keeps an attention sink inside the memory (the passage's first token) that a read must preserve.
+
+**Decision (forward, open):** stop tuning the linear read and the keys. A fixed-size linear state cannot provide the sharp, positional read that context gets. The proposed next design is a two-level memory: learned routing selects the passage, then a small softmax store of that passage's own Qwen keys/values (with positions and the sink) is read by normal attention. To be tested first, without training: how few stored tokens per passage keep most of the 68.3. Reusable: `memwmlm.models.delta_reader` (`QueryReader`, `SlotRouter`, agreement/balance losses) and the `--knn-kernel` sharpness diagnostic.

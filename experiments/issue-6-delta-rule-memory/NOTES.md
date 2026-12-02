@@ -34,7 +34,7 @@ bf16. All runs below are from an uncommitted working tree on branch
 
 ## 2026-11-11 — Diagnostic 1: do frozen heads address the right passage?
 
-`probe_head_retrieval.py`, calibration split, 256 questions. Score = max cosine
+`probes.py head-retrieval`, calibration split, 256 questions. Score = max cosine
 between any pre-RoPE query token of the closed-book prompt and any key of a
 passage; top-1 = own passage ranked first among the N in its bank.
 
@@ -51,7 +51,7 @@ selection rule (above).
 
 ## 2026-11-11 — Diagnostic 2: what does a 128×128 head state retain?
 
-`probe_state_fidelity.py`, calibration split. Write every token of N passages
+`probes.py state-fidelity`, calibration split. Write every token of N passages
 (first token skipped) into per-layer/KV-head states; read with (a) the written
 keys, (b) keys of 16 passages that were **never written**. Metric: cosine
 between read-out and true value after removing the mean value (specific
@@ -89,7 +89,7 @@ Design consequences (to be recorded as amendments before eval-memory runs):
 - The `d` sweep of Variant 2 is the direct capacity test; Variant 1 is fixed at
   128 per head (28 × 8 states).
 
-## 2026-11-11 — V1-frozen calibration sweep 1 (`sweep_v1_frozen.sh`)
+## 2026-11-11 — V1-frozen calibration sweep 1 (`run_original.sh sweep-frozen`)
 
 Calibration questions 256–383 (128), key centring on, delta rule. Closed-book
 25.8% (= null memory at N=1; 26.6% null at N=16).
@@ -189,7 +189,7 @@ Hebbian storage. A normalised rerun is part of the write-parameter sweep
 
 ## 2026-11-12 — Write-parameter sweep, Stages A and C (calibration 384–895)
 
-`runs/delta-rule/v1-write-sweep/`, scored by `score_sweep.py`. Closed-book on
+`runs/delta-rule/v1-write-sweep/`, scored by `analyze.py score-sweep`. Closed-book on
 this slice 20.51%. Selection score = mean over N ∈ {1,2,4,16} of
 (memory − shuffled) EM. Selected rows (memory / shuffled EM at N = 1, 2, 4, 16):
 
@@ -354,7 +354,7 @@ eval_v2 (global corpus 4,342 passages), EM %:
 Closed-book references: 21.9 / 25.6 / 18.2 / 16.0. Memory is at or slightly
 below closed-book everywhere; counterfactual changes nothing.
 
-`probe_v2.py` (d = 2048, WikiText val, 256 queries): teacher-forced loss
+`probes.py v2` (d = 2048, WikiText val, 256 queries): teacher-forced loss
 with the real S vs with S of N *other* sentences vs S = 0:
 
 | N | real | wrong | null |
@@ -392,7 +392,7 @@ Diagnostics on the way:
   median 0.44). With RMS input, keys have mean pairwise cosine 0.46 at
   init and 0.65 after V2 training; with per-dim standardisation 0.01.
 
-`probe_v2.py` on the sanity pilot (256 queries; null = no read at all):
+`probes.py v2` on the sanity pilot (256 queries; null = no read at all):
 
 | N | real loss | wrong loss | null loss | EM real / wrong / null |
 |---|---|---|---|---|
@@ -418,7 +418,7 @@ mostly hard (obscure names), not mis-formatted; trained interfaces still
 reach ~3.3 with a *wrong* S, i.e. they learn a content-independent prior of
 the WikiText answer distribution.
 
-`probe_v2.py` (256 queries):
+`probes.py v2` (256 queries):
 
 | N | real loss | wrong loss | null loss | EM real / wrong / null |
 |---|---|---|---|---|
@@ -435,7 +435,7 @@ sentences (largest real-vs-wrong effect in all pilots), but nothing that
 survives N ≥ 64, far below the 4,342-passage corpus. Per the rule, the
 pre-registered V2 is completed at d = 4096 (write chunk 512).
 
-## 2026-11-16 — V2 d = 4096 and V1 expanded keys (`run_queue_1116.sh`)
+## 2026-11-16 — V2 d = 4096 and V1 expanded keys (`run_original.sh queue-1116`)
 
 V2 pre-registered, d = 4096, seed 0, write chunk 512 (`runs/delta-rule/v2/d4096-s0/`):
 train_seen 18.55, train_heldout 23.44, dev_in 15.62, dev_out 16.02, cf dev_in
@@ -444,7 +444,7 @@ N 1,024 / 4,342 / closed 2.54 / 2.54 / 1.37. dev_in vs closed-book −2.5
 [−5.3, +0.2], vs counterfactual 0.0 [−1.2, +1.0]. Same picture as d ≤ 2048.
 
 V1 expanded keys (`runs/delta-rule/global-v1/expand/`, gate by train_seen,
-`select_v1_expand.py`): table in RESULTS. Hebbian g2 at every D ≈ closed-book
+`analyze.py select-expand`): table in RESULTS. Hebbian g2 at every D ≈ closed-book
 (dev_in 18.6–19.3), g8 already 3–5%, g ≥ 32 0%. Delta: only g 0.1 non-zero
 (4–11%), all larger gates 0%; selected gate sits on the grid edge, EM falls
 monotonically with the gate, so extending the grid downwards can only approach
@@ -463,7 +463,7 @@ above, and the first RESULTS draft) understated it: a small answer-dependent
 difference is still there at N = 4 and gone at N = 16. Absolute EM falls
 regardless (21.6 → 13.3 → 0.4 vs closed-book 17.1).
 
-## 2026-11-16 — Qwen3-4B check (`runs/delta-rule/qwen3-4b/`, `run_4b.sh`)
+## 2026-11-16 — Qwen3-4B check (`runs/delta-rule/qwen3-4b/`, `run_original.sh 4b`)
 
 Restarts: first adapted run OOM → `--micro-batch 8` (README note); V2b OOM
 at step 1 → `train_v2.py --micro-batch 8` (README note). Steps 1–5 otherwise
@@ -506,9 +506,9 @@ steps, 1,914 s): probe real/wrong loss and EM: N1 3.055/3.257, 5.86/3.91;
 N4 2.860/2.919, 5.47/4.69; N64 2.985/3.024, 4.69/3.52; N1024 3.948/3.668,
 2.34/3.12. **Decision rule passes** (gap 0.20 ≥ 0.1 at N = 1; real EM >
 wrong EM at N = 64, by 3 of 256 queries). Per the amendment it is evaluated
-on TriviaQA (`eval_v2.py`).
+on TriviaQA (`eval_v2.py global`).
 
-## 2026-11-17/18 — 4B V2 widths and expanded keys (`run_4b_sweeps.sh`)
+## 2026-11-17/18 — 4B V2 widths and expanded keys (`run_original.sh 4b-sweeps`)
 
 README amendment "4B coverage" written before the runs. Queue log
 `runs/delta-rule/queue-4b-sweeps{.part1,.part2,}.out`.
@@ -519,7 +519,7 @@ README amendment "4B coverage" written before the runs. Queue log
   equal weights (bias 5.1924e-6 vs 5.1934e-6). Ran with micro-batch 8 +
   chunk 2,048 + expandable segments (README note before results). The failed
   first log is kept at `runs/.../v2/d4096-s0.oom-1117/`.
-- My queue watcher used `pgrep -f run_4b_sweeps.sh`, which matched its own
+- My queue watcher used `pgrep -f run_original.sh 4b-sweeps`, which matched its own
   command line, so it never saw the queue exit (the first OOM sat ~2 h
   unnoticed). Use the PID or a pattern that cannot match the watcher.
 
@@ -547,7 +547,7 @@ grid edge), dev_in 31.1 / 32.8 / 33.6 / 34.0, cf within 0.6, follow 0.
 D 4,096: delta −10.2 [−13.5, −6.8] vs closed, −0.2 vs cf; Hebbian −1.2
 [−3.5, +1.0], −0.2 [−1.0, +0.6]. Criterion not met. Same picture as 1.7B.
 
-## 2026-11-18 — Code review, fixes, capacity test (`run_capacity.sh`)
+## 2026-11-18 — Code review, fixes, capacity test (`run_original.sh capacity`)
 
 User asked whether memory ≈ swapped memory could be a code bug. Independent
 review agent (given code + protocol, not conclusions): no such bug; checked
@@ -580,7 +580,7 @@ comment draft.
 
 User asked whether old runs need redoing. 29/512 dev_in passages start with
 an answer alias (often the answer recurs later, e.g. "Monotremes …
-Monotremata"); WikiText val 15/4,596. `check_first_token.py`: on the other
+Monotremata"); WikiText val 15/4,596. `analyze.py first-token`: on the other
 483 questions memory − cf is within [−1.2, +0.6] for every global run, same
 as on all 512 → no rerun needed for this bug. Expanded-key global runs still
 carry the uncentred-query mismatch (labelled in RESULTS); the fixed
@@ -589,7 +589,7 @@ offered to the user as optional.
 
 ## 2026-11-18 — Global D 4,096 rerun with both fixes
 
-User asked for the optional rerun. `run_expand_fixed.sh` (sink prefix +
+User asked for the optional rerun. `run_original.sh expand-fixed` (sink prefix +
 centred queries, frozen, D 4,096; delta β 0.5 gates 0.1/0.3/1/3, Hebbian
 β 1/T gates 2/8/32/128), ~1 h, no errors. Selection on train_seen picks the
 smallest gate everywhere again (all larger gates give 0 EM). dev_in:
@@ -598,19 +598,19 @@ smallest gate everywhere again (all larger gates give 0 EM). dev_in:
 vs cf only 1.7B delta > 0 (+1.2 [+0.4, +2.1]). Criterion not met. Hebbian
 got more harmful than the flawed run (query centring raises the read
 scale at a fixed gate); 4B delta less harmful. Conclusion unchanged.
-`select_v1_expand.py` gained an optional run-root argument.
+`analyze.py select-expand` gained an optional run-root argument.
 
 ## 2026-11-18 — 1.7B capacity sensitivity at equal gates
 
 User asked to remove the "1.7B A at grid edge" caveat. Amendment first,
-then `run_capacity_sens.sh` (A g0.1, A g0.2, B g0.2; B g0.1 = eval-B),
+then `run_original.sh capacity-sens` (A g0.1, A g0.2, B g0.2; B g0.1 = eval-B),
 ~45 min, no errors. N*: g0.1 A 1 / B 0; g0.2 A 1 / B 1 → N*(B) ≤ N*(A) at
 both gates, same as 4B. A g0.2 N1 +5.4 vs shuffled (cf. old 1.7B +4.5 at
 0.2 without the sink fix). Caveat resolved in RESULTS.
 
 ## 2026-11-19 — Sanity check: store key→value pairs, read with keys
 
-Maintainer is sceptical of "no gain at all". `sanity_kv.py` tests the store
+Maintainer is sceptical of "no gain at all". `sanity.py kv` tests the store
 alone, outside generation. Outputs `runs/delta-rule/sanity/`.
 
 - Synthetic (d 128, random values, top-1 = nearest stored value): iid or
@@ -642,7 +642,7 @@ V2 first-token check: the V2 writer skips token 0 (`passage_tokens`,
 `skip_first=True`) and writes per token (no pooling), so the pooling/sink
 flaw of the first sanity attempt does not apply to V2.
 
-`sanity_inject.py`: value = input embeddings of the answer tokens (8 slots),
+`sanity.py inject`: value = input embeddings of the answer tokens (8 slots),
 key = standardised mean-pooled hidden state (sink excluded), DPFP ν 2
 (D 8192), delta. The read is put into Qwen's input as soft tokens after
 "Memory:". Qwen3-1.7B, train questions. EM %, layer 27 (layer 14 within ±1,
@@ -697,7 +697,7 @@ statistics (no training) before writing/reading.
 ## 2026-11-19 — Upper bound for V1: uncompressed key–value memory, softmax read
 
 README amendment (same date) before eval. `--read knn --knn-top-k 4 --layers
-all --sink-prefix`, queue `run_knn_upper.sh`, outputs
+all --sink-prefix`, queue `run_followup.sh knn-upper`, outputs
 `runs/delta-rule/knn-upper/1.7b/`. Development (calibration only):
 position-free stored keys swamp attention (garbage output) → right-aligned
 RoPE positions (unit test: = passage pasted in context for one passage);
@@ -747,7 +747,7 @@ help. ε = 0.1 fixed for the QA test (README amendment).
 
 1.7B, delta β = α = 1, centred + whitened (ε 0.1) keys and queries, sink
 fix; W = D 128, WB = DPFP ν 16 (D 4,096). Gate by calibration N 16 memory −
-shuffled (`select_capacity_gate.py`):
+shuffled (`analyze.py select-gate`):
 
 | gate | 0.05 | 0.1 | 0.2 | 0.5 | 1 |
 |---|---|---|---|---|---|
@@ -779,11 +779,11 @@ question→passage matching: the question's queries still do not point at the
 answer tokens' keys. Consistent with the upper bound (exact uncompressed
 keys work to N 16–64): the limit is compression plus frozen matching, and a
 linear transform of keys cannot fix the matching. Outputs
-`runs/delta-rule/whiten/1.7b/`, queue `run_whiten.sh`.
+`runs/delta-rule/whiten/1.7b/`, queue `run_followup.sh whiten`.
 
 ## 2026-11-19 — Sanity check 3: self-read of the real V1 memory
 
-`sanity_selfread.py`, 1.7B, delta β = α = 1, all 28 layers × 8 KV heads,
+`sanity.py selfread`, 1.7B, delta β = α = 1, all 28 layers × 8 KV heads,
 sink prefix, centred keys; memory filled as in `run_banks.py` with N eval
 passages, read through `_read` (gate 1) with the stored tokens' own keys.
 top-1 = right token identified among all stored values (mean over heads);
@@ -840,7 +840,7 @@ retriever / projection), not storage.
 
 ## 2026-11-20 — Sanity check 5: read memory with the same passage (cloze)
 
-`sanity_cloze.py` (README amendment 2026-11-20). Memory = banks of N eval
+`sanity.py cloze` (README amendment 2026-11-20). Memory = banks of N eval
 passages written as usual; test prompt = sink + the same passage cut right
 before the answer (identical tokens), greedy continuation, hit = starts
 with the gold answer. 871 items (prefix ≥ 3 words). No memory 19.3, full
@@ -919,12 +919,12 @@ Z_ctx the context softmax normaliser; plus learned per-token β.
 
 ## 2026-11-23 — Sanity check 6: usual question, memory read with the passage's mean query
 
-README amendment of 2026-11-23. `run_passage_query.sh`, Qwen3-1.7B, banks-v2
+README amendment of 2026-11-23. `run_followup.sh passage-query`, Qwen3-1.7B, banks-v2
 eval (1,024 questions; closed-book 17.1). Every layer reads the memory with the
 mean pre-RoPE query of the question's own passage (counterfactual: of the
 stored swapped passage) at every token, not the token's own query. Paired 95%
 bootstrap CIs (10,000 resamples, seed 20261111); "follow" = answers the
-swapped answer. Script: `ci/pq_ci.py`.
+swapped answer. Script: `ci/followup_ci.py pq`.
 
 | Config | N | gate | memory | shuffled | counterf. (follow) | mem − shuf | mem − cf | mem − closed |
 |---|---|---|---|---|---|---|---|---|
@@ -979,8 +979,8 @@ pushes harder). The rule rewards noise-sized leads at harmful gates; it
 does not change N\*.
 
 Fixed-gate row (README amendment "fixed-gate row"; gate 0.05 for every N;
-`run_passage_query_fixed.sh`, outputs `runs/delta-rule/passage-query/1.7b/fixed-g0.05/`,
-`ci/pq_fixed_ci.py`). EM %, closed-book 17.1, follow 0.0 everywhere:
+`run_followup.sh passage-query-fixed`, outputs `runs/delta-rule/passage-query/1.7b/fixed-g0.05/`,
+`ci/followup_ci.py pq-fixed`). EM %, closed-book 17.1, follow 0.0 everywhere:
 
 | Config | N 1 mem / shuf / cf | N 4 | N 16 | N 64 |
 |---|---|---|---|---|
@@ -996,13 +996,13 @@ gate-0.05 read already costs ~11 points, independent of what is stored.
 
 ### 2026-11-24 — Check 6: code verification and why it fails
 
-Wiring (`ci/pq_wiring.py`, real Qwen3-1.7B, `run_banks.run_bank`, 4
+Wiring (`ci/followup_ci.py pq-wiring`, real Qwen3-1.7B, `run_banks.run_bank`, 4
 questions): all 112 memory reads (28 layers × prompt pass + 3 decode steps)
 used each row's own passage mean query (max difference 0.06 = bf16
 rounding; different passages' queries differ by up to 1.5); `read_queries`
 is reset afterwards. Unit tests cover the masked mean and the knn rotation.
 
-What the read returns (`ci/pq_what.py`, config A, gate 1, first 64
+What the read returns (`ci/followup_ci.py pq-what`, config A, gate 1, first 64
 eval passages, mean over all layers/heads). answer_rank = percentile of the
 answer tokens' values among the own passage's values by cosine to the
 read-out (0.5 = chance); soft = the same query in a softmax over the stored
@@ -1031,13 +1031,13 @@ averaged linear read cannot do.
 
 ## 2026-11-24 — V1-LoRA on small banks: result
 
-README amendment of 2026-11-24, `run_lora_banks.sh`, Qwen3-1.7B, config A
+README amendment of 2026-11-24, `run_followup.sh lora-banks`, Qwen3-1.7B, config A
 (delta β 1, centred keys, D 128), writing by frozen Qwen; LoRA r8 q/o + gates
 (1.84 M), 2,000 steps, final checkpoint. Validation loss (N 1 / 4 / 16):
 LoRA 1.61 / 3.31 / 3.65 → 0.89 / 1.74 / 2.35 (best ~step 750–1250, slight
 overfit after); control 2.53 / 3.46 / 4.07 → 1.64 / 1.98 / 2.13. Mean gate:
 LoRA 0.1 → 0.037; control 0.1 → −0.0005 (it learns to switch memory off).
-Paired CIs as before (`ci/lora_ci.py`). Frozen closed-book 17.1.
+Paired CIs as before (`ci/followup_ci.py lora`). Frozen closed-book 17.1.
 
 | LoRA | N | memory | shuffled | counterf. (follow) | mem − shuf | mem − cf | mem − closed (same LoRA) | mem − control LoRA mem |
 |---|---|---|---|---|---|---|---|---|
@@ -1084,8 +1084,8 @@ failed because it was trained on the ill-conditioned global state.
 
 ## 2026-11-24 — V1-LoRA + learned β (option 1, per layer × KV head): result
 
-`run_lora_beta.sh`; outputs `runs/delta-rule/lora-banks/1.7b/{lora-beta-*.pt,eval-beta-*}`;
-`ci/lora_beta_ci.py`. Learned β (mean over KV heads) stays ~0.85–0.92 in
+`run_followup.sh lora-beta`; outputs `runs/delta-rule/lora-banks/1.7b/{lora-beta-*.pt,eval-beta-*}`;
+`ci/followup_ci.py lora-beta`. Learned β (mean over KV heads) stays ~0.85–0.92 in
 layers 0–18 and drops to 0.53–0.73 in layers 19–26 (min 0.08); control's β
 mean 0.87 and its gates go to 0.0001 (memory switched off).
 
@@ -1108,8 +1108,8 @@ is next.
 
 ## 2026-11-24 — V1-LoRA + per-token β (option 2): result
 
-`run_lora_tbeta.sh`; outputs `runs/delta-rule/lora-banks/1.7b/{lora-tbeta-*.pt,eval-tbeta-*}`;
-`ci/lora_tbeta_ci.py`. Closed-book with this LoRA, no memory: 20.2.
+`run_followup.sh lora-tbeta`; outputs `runs/delta-rule/lora-banks/1.7b/{lora-tbeta-*.pt,eval-tbeta-*}`;
+`ci/followup_ci.py lora-tbeta`. Closed-book with this LoRA, no memory: 20.2.
 
 | N | memory | shuffled | counterf. (follow) | mem − shuf | mem − cf | mem − closed | mem − control LoRA | mem − fixed-β LoRA | mem − option 1 |
 |---|---|---|---|---|---|---|---|---|---|
@@ -1141,7 +1141,7 @@ Pre-registered in the README amendment "per-token β + bigger memory". Same
 recipe as option 2, memory keys 128 → 4,096 wide (centred keys/queries +
 DPFP ν 16). Qwen3-1.7B, 1,024 eval questions, one seed; frozen closed-book
 17.1; this LoRA with memory off 19.8 (control LoRA 19.6). Paired bootstrap
-CIs (10,000, seed 20261111). Script: `ci/lora_dtbeta_ci.py`.
+CIs (10,000, seed 20261111). Script: `ci/followup_ci.py lora-dtbeta`.
 
 | N | memory | shuffled | cf (follow) | m − shuf | m − cf | m − own closed-book | m − control-LoRA mem | m − option 2 (D 128) |
 |---|---|---|---|---|---|---|---|---|
@@ -1168,7 +1168,7 @@ README amendment "passages in the context instead of memory". Same 1,024
 eval questions and banks-v2 banks; memory off. Frozen numbers from the
 original stage (`runs/delta-rule/eval-baselines`); the frozen oracle rerun
 reproduces them exactly (1,024 / 1,024 identical predictions). LoRA = the
-option 2 (per-token β) LoRA, memory off. Script: `ci/context_ci.py`.
+option 2 (per-token β) LoRA, memory off. Script: `ci/followup_ci.py context`.
 
 | N | context, frozen | context, LoRA | memory: fixed-β LoRA | option 2 | option 2 + bigger memory | option 2 memory − LoRA context |
 |---|---|---|---|---|---|---|
@@ -1194,11 +1194,11 @@ Closed-book: frozen 17.1, LoRA 20.2.
 
 ## 2026-11-25 — Variant 2 on small banks (step A): result
 
-README amendment "Variant 2 on small banks (step A)". `eval_v2_banks.py`,
+README amendment "Variant 2 on small banks (step A)". `eval_v2.py banks`,
 banks-v2 eval, 1,024 questions; paired bootstrap CIs (10,000, seed
-20261111; `ci/v2banks_ci.py`). Closed-book here 16.5 (plain) /
+20261111; `ci/followup_ci.py v2banks`). Closed-book here 16.5 (plain) /
 21.1 (+ LoRA) instead of 17.1 / 20.2 because this script keeps
-`eval_v2.py`'s TF32 setting; every comparison below is within one run.
+`eval_v2.py global`'s TF32 setting; every comparison below is within one run.
 
 | run | closed-book | memory N = 1 / 4 / 16 / 64 | shuffled | counterfactual | N\* (retrieves) |
 |---|---|---|---|---|---|
@@ -1228,7 +1228,7 @@ README amendment "Variant 2, step B". `train_lora_banks.py --task cloze
 --writer-rank 8 --learn-beta token` (WikiText fill-in-the-blank only; no
 TriviaQA in training), then `run_banks.py` config A on banks-v2 eval,
 1,024 questions; paired bootstrap CIs (10,000, seed 20261111;
-`ci/v2q_ci.py`). Plain frozen Qwen closed-book on these questions: 17.1.
+`ci/followup_ci.py v2q`). Plain frozen Qwen closed-book on these questions: 17.1.
 
 | run | closed-book (same model) | memory N = 1 / 4 / 16 / 64 | shuffled | counterfactual (follow) | N\* |
 |---|---|---|---|---|---|
@@ -1254,3 +1254,462 @@ Pre-registered criteria (main model):
 - First Variant 2 that retrieves on TriviaQA. Compared with Variant 1's
   best (per-token β + DPFP, TriviaQA-trained: 53.2 / 41.2 / 27.0 / 18.9)
   it is close at N = 1 and falls off faster with N.
+
+## 2026-11-26 — Variant 2 step B, bigger keys (d 1,024 and 4,096): result
+
+README amendment "step B, bigger keys — first two widths". `run_followup.sh v2q-d`
+(DPFP ν 4 / 16, centred keys and queries; otherwise the step B recipe);
+outputs `runs/delta-rule/v2q/d{1024,4096}/`; `ci/followup_ci.py v2q-d`. 1,024
+questions, paired bootstrap CIs (10,000, seed 20261111). Plain Qwen
+closed-book 17.1. d 128 = step B.
+
+| d | closed-book (same model) | memory N = 1 / 4 / 16 / 64 | shuffled | cf (follow N 1) | control-model memory | N\* | works / helps at |
+|---|---|---|---|---|---|---|---|
+| 128 (step B) | 7.8 | 48.5 / 25.0 / 10.5 / 4.0 | 2.7 / 0.9 / 1.3 / 2.6 | 1.7 / 0.4 / 1.8 / 2.0 (27.6) | 23.4 / 22.7 / 22.1 / 21.9 | 64 | 1 / 1 |
+| 1,024 | 11.5 | 32.6 / 18.8 / 10.3 / 5.0 | 2.1 / 2.5 / 2.3 / 2.8 | 2.6 / 2.1 / 3.3 / 3.4 (17.4) | 22.5 / 22.9 / 22.4 / 22.4 | 64 | 1 / 1 |
+| 4,096 | 14.6 | 42.8 / 25.2 / 12.7 / 5.2 | 3.7 / 2.7 / 3.8 / 3.6 | 2.8 / 2.9 / 3.7 / 3.5 (20.7) | 22.6 / 22.3 / 22.9 / 22.7 | 64 | 1 / 1 |
+
+Memory − d 128 memory: d 1,024 −15.9 [−19.0, −12.8] / −6.2 [−9.1, −3.3] /
+−0.3 / +1.0 [−0.6, +2.6]; d 4,096 −5.8 [−8.7, −2.8] / +0.2 / +2.1 [−0.1,
++4.5] / +1.2 [−0.4, +2.7] (N 1 / 4 / 16 / 64).
+
+- **Width does not matter** by the pre-registered rule: neither width beats
+  d 128 at any N (CI > 0); both are worse at N = 1. The sweep stops; d 512
+  and 2,048 are not run.
+- Both widths still retrieve at every N (memory > shuffled and cf, CIs > 0)
+  and beat their control model and own closed-book at N = 1 only (d 4,096
+  at N = 4: +2.9 [−0.4, +6.4] vs control).
+- Wider keys damage closed-book less (7.8 → 11.5 → 14.6; plain Qwen 17.1),
+  so vs plain Qwen d 4,096 is +25.7 / +8.1 at N 1 / 4 (d 128: +31.4 / +7.9).
+- On WikiText the wider memory does help at 16 sentences (right-memory val
+  loss 2.21 / 1.96 / 1.71 for d 128 / 1,024 / 4,096; wrong ≈ 4.0–4.6), but
+  this does not carry over to TriviaQA passages.
+- As with Variant 1 (bigger memory changed nothing at N ≤ 16), the drop
+  with N is not fixed by key space here; training banks stop at 16.
+
+## 2026-11-26 — Interference diagnostic, part 1 (accuracy by passage length): result
+
+README amendment "Diagnostic — is one passage already stored lossily …",
+part 1. Existing N = 1 predictions, 1,024 questions split into quartiles of
+written passage tokens (median 41); `ci/followup_ci.py length`.
+
+| condition | 8–26 tok | 27–40 | 41–55 | 56–156 |
+|---|---|---|---|---|
+| closed-book (frozen) | 16.5 | 16.6 | 16.9 | 18.4 |
+| context, frozen | 72.3 | 75.7 | 67.7 | 68.0 |
+| context, option-2 LoRA | 69.1 | 68.7 | 63.8 | 67.6 |
+| memory D 128 (option 2) | 61.0 | 52.5 | 49.6 | 53.5 |
+| memory D 4,096 (config B) | 59.8 | 54.4 | 49.2 | 49.6 |
+| uncompressed softmax memory | 65.5 | 72.2 | 68.8 | 64.1 |
+
+(memory − context), longest minus shortest quartile: D 128 −6.0 [−16.4,
++4.1]; D 4,096 −8.7 [−18.8, +1.3]; uncompressed vs frozen context +2.9
+[−3.7, +9.3].
+
+- Direction as interference predicts (the gap to context widens with length
+  for the delta memories, not for the uncompressed one), but **neither CI
+  excludes 0**: not shown.
+- Even the shortest passages (8–26 tokens) lose ~8–9 points to context, so
+  something besides within-passage interference costs accuracy.
+
+## 2026-11-26 — Interference diagnostic, part 2 (exact vs delta write, same reader): result
+
+`run_followup.sh exact-write`, `diag_interference.py select-ridge`, `diag_interference.py self-read`,
+`ci/followup_ci.py exact-write`; outputs `runs/delta-rule/exact-write/`. λ chosen
+per width / write / N on 512 calibration questions (`selected.json`):
+D 128 exact 1, exact_beta 0.1; D 4,096 exact 0.1 / 1 / 1, exact_beta
+0.1 / 0.1 / 1 (N 1 / 4 / 16). Self-read on 128 eval passages: top-1 = share
+of stored tokens whose own key reads back their own value best.
+
+| D, N | context (opt-2 LoRA) | delta mem (self-read top-1) | exact mem (top-1) | exact − delta | exact_beta mem (top-1) | exact_beta − delta |
+|---|---|---|---|---|---|---|
+| 128, 1 | 67.3 | 54.1 (0.44) | 58.3 (0.92) | +4.2 [+1.4, +7.1], 32% of gap | 60.6 (0.74) | +6.5 [+4.2, +8.9], 50% of gap |
+| **4,096, 1 (primary)** | 67.3 | 53.2 (0.57) | 51.6 (0.99) | **−1.7 [−4.7, +1.4]** | 56.2 (0.79) | +2.9 [+0.8, +5.1], 21% |
+| 4,096, 4 | 67.9 | 41.2 (0.54) | 39.0 (0.94) | −2.2 [−5.0, +0.5] | 44.6 (0.78) | +3.4 [+1.1, +5.8], 13% |
+| 4,096, 16 | 67.9 | 27.0 (0.52) | 26.0 (0.92) | −1.0 [−3.5, +1.6] | 29.1 (0.68) | +2.1 [+0.1, +4.2], 5% |
+
+All exact / exact_beta memories beat shuffled and counterfactual (CIs > 0);
+all stay below context (CIs < 0).
+
+- **Primary (exact, D 4,096, N 1): self-read becomes near-perfect (0.57 →
+  0.99) but EM does not rise** (CI includes 0). By the registered reading,
+  the stored content is not the main limit; the read is.
+- The delta write *is* lossy (only ~44–57% of a passage's tokens read back
+  as themselves), and removing that loss helps a little in places: at D 128
+  exact +4.2 (32% of the gap), exact with the learned β weighting +6.5 (50%
+  of the gap); at D 4,096 exact_beta +2–3.4 (5–21%). Interference is a real
+  but secondary cost; it is the main cause only for exact_beta at D 128,
+  at the 50% threshold.
+- **The drop with N is not caused by lossy writes:** at D 4,096 the exact
+  write keeps self-read at 0.92–0.94 for 4 and 16 passages, yet EM falls
+  just as fast as with the delta write (51.6 → 39.0 → 26.0 vs 53.2 → 41.2 →
+  27.0). With more passages the question's query hits the wrong stored
+  tokens; this matches the uncompressed memory also falling with N
+  (67.7 → 11.3).
+- Weighting by β beats plain exact storage: storing everything perfectly
+  without the gate is worse than storing selectively. The gate matters
+  for what the reader sees, not only for interference.
+- Caveat (registered): both readers were trained on delta-rule states, so
+  exact states are off-distribution; this can understate the exact write.
+  A reader trained on exact states is the open check.
+
+## 2026-11-27 — Failure examples at N = 1 (maintainer request)
+
+`ci/followup_ci.py failures`: questions the option-2 LoRA answers with the
+passage in context but not from D 128 memory. 245 of 1,024. Of these: 88
+answer with another string from the passage, 72 share a word with the gold
+(F1 > 0), 18 give exactly frozen Qwen's closed-book answer; 168 also fail
+with D 4,096 delta memory and 156 with the D 4,096 exact write. Ten random
+examples (seed 20261127) are printed by the script; 9 are quoted in the
+reply draft (one dropped for a noisy TriviaQA alias list: "Meyer
+Wolfsheim" counts as an answer to a *Great Gatsby* question). Patterns:
+wrong item from the passage (Edward III for Richard II), garbled copy of
+the right item ("Vitamite", "Fransis of Wycombe"), and fallback to prior
+knowledge (UH-60 for Marine One, postage stamps for umbrella).
+
+## 2026-11-27 — Two failures traced through write and read (`diag_interference.py one-question`)
+
+D 128 option-2 memory, N = 1, the question's own passage. Teacher-forced
+probability of the whole gold answer (P), and the first-token rank.
+
+| question | written? (β of answer token; self-read delta / exact) | P closed-book | P delta memory | P exact memory | P in context |
+|---|---|---|---|---|---|
+| Hanway → umbrella (sfq_23035) | β 0.62 (≈ other tokens); 54% / 97% | 0.000 (rank 267) | 0.003 (rank 10; "post…" 0.11 wins) | 0.111 ("U" rank 1, 0.47; greedy → "Uppercase letters") | 0.996 |
+| 1377–99 → Richard II (odql_88) | β 0.60; 73% / 99% | 0.001 | 0.037 ("Edward" 0.87) | 0.039 ("Edward" 0.85) | 0.677 |
+
+- Hanway: stored (β not ≈ 0), but the delta write keeps the token only in
+  about half of the layer × head memories. The read shifts the answer
+  towards umbrella, too weakly to beat the prior. Lossless storage helps
+  (0.003 → 0.111) but stays far from context (0.996): both write loss and
+  a weak read.
+- Richard II: stored well; the read pulls up the wrong name from the same
+  passage (Edward), and lossless storage changes nothing: a read failure.
+
+## 2026-11-27 — Failure examples with the passage in context (maintainer request, clarified)
+
+`ci/followup_ci.py context-failures`: frozen Qwen3-1.7B, oracle passage in the
+prompt, N = 1: 298 of 1,024 wrong (70.9% EM). Of these: 145 share a word
+with the gold (F1 > 0); 176 answer with a string from the passage; 33 equal
+the closed-book answer; 211 also fail with the V1 LoRA in context; 97 are
+right from V1 D 128 memory. 96 contain an accepted alias (or the passage's
+answer span) as whole words, so a lenient score would be ~80.3%. In 10
+random failures (seed 20261127): ~5 are correct answers failed by strict EM
+("Crimean War", "Tiananmen Square", "Battle of Little Bighorn", full
+sentences); ~4–5 have passages that contain the answer string but do not
+support the answer (`prepare_banks.py` selects by answer-string match +
+question-word overlap, no entailment check: planets list for "diameter
+closest to Earth", Golden Girls passage without the show's name, House of
+Dunkeld via David I, Reims without the surrender). So the in-context
+ceiling is set mostly by data and scoring, not by Qwen's reading.
+
+## 2026-11-30 — Answerable-subset re-analysis: result
+
+README amendment 2026-11-30. Judgement (Claude, 4 independent batches of
+256, blind to predictions; `data/passage_support.jsonl`): yes 573, partial
+272, no 179. Author spot-check of 54 (the 19 example questions + 35
+random, seed 20261130): agree on 52; the 2 disagreements are partial →
+I'd say yes (Tiananmen, Richard II), so the `yes` subset is conservative.
+`ci/followup_ci.py answerable`; EM / lenient, all 1,024 → `yes` subset (573):
+
+| condition | N 1 | N 4 | N 16 | N 64 |
+|---|---|---|---|---|
+| context, frozen | 70.9 → **78.2** (lenient 80.3 → 88.8) | 68.4 → 77.0 | 62.3 → 74.0 | 53.8 → 67.4 |
+| context, V1 LoRA | 67.3 → 75.4 (lenient 88.1) | 67.9 → 76.4 | 67.9 → 76.4 | 64.7 → 76.1 |
+| V1 memory D 128 | 54.1 → **56.5** (lenient 57.1 → 60.2) | 41.4 → 43.3 | 26.5 → 27.9 | 15.9 → 17.5 |
+| V1 memory D 4,096 | 53.2 → 57.6 | 41.2 → 47.6 | 27.0 → 29.8 | 18.9 → 20.9 |
+| V2 step B | 48.5 → 53.8 | 25.0 → 27.4 | 10.5 → 11.3 | 4.0 → 4.0 |
+| softmax memory, frozen | 67.7 → 75.9 | 49.7 → 58.3 | 32.4 → 40.0 | 11.3 → 14.8 |
+| closed-book, frozen | 17.1 → 18.2 | | | |
+
+Memory − context on the subset (EM, frozen context): V1 D 128 −21.6
+[−26.4, −16.9] / −33.7 / −46.1 / −49.9 (N 1 / 4 / 16 / 64); memory/context
+72% at N 1 (76% on all questions; vs V1-LoRA context 75%, was 80%).
+Softmax memory vs frozen context at N 1: −2.3 [−4.9, +0.3] (97%).
+
+Registered reading: on EM, context on the subset is 78.2 (< 85), so the
+first clause is not met; on lenient it is (88.8) and V1 memory rises far
+less (60.2). Either way context gains more from answerable passages than
+memory (EM +7.3 vs +2.4), so the gap was somewhat understated: at N = 1
+V1 memory reaches ~72–75% of context (EM) or ~68% (lenient), not ~80%.
+Earlier conclusions hold qualitatively (memory works at small N, read is
+the bottleneck, drop with N); the in-context ceiling on answerable
+passages is ~78 EM / ~89 lenient. Uncompressed softmax memory still
+matches context at N = 1 on the subset.
+
+## 2026-11-30 — Manual review of the 64 answerable in-context failures (post hoc)
+
+Not pre-registered (prompted by the user spotting two over-lenient `yes`
+verdicts). The 64 `yes` questions that frozen Qwen gets wrong with the
+passage in context even under lenient scoring, reviewed by the author;
+`data/context_failure_review.jsonl`:
+- **reading_failure 39:** passage answers, Qwen picks something else —
+  mostly another entity of the right type from the same passage (pilot
+  for musician, actor for character, minting year for issue year) or a
+  word from the question (Boise → "Idaho", Makepeace → "Thackeray");
+- **scoring_miss 18:** right or near-right ("Tet"/"Tết", "CGC", "La Môme
+  Piaf", "Herbert Kitchener"); 4 of these have a wrong passage answer
+  span from `prepare_banks.py` (e.g. "Man with The Yellow Hat" for
+  Curious George);
+- **passage_not_answering 7:** judge too lenient (Hevea passage never
+  names the species; Frost passage never says who Toolan assists; Ford
+  passages never name him; Monopoly game not named; two ambiguous).
+
+So the judge errs both ways (2/54 too strict in the spot-check, 7/64 too
+lenient here). On the ~566 truly answerable questions, frozen Qwen with
+the passage in context is right (counting scoring misses) on ~527 =
+**~93%**; real reading failures ~7%.
+
+## 2026-11-30 — Variant R (separate reader network, SQuAD-trained): result
+
+README amendment 2026-11-30. `prepare_squad.py` (67,482 train / 8,081 val
+rows; 5,897 + 814 dropped for TriviaQA-alias leakage), `train_reader.py`
+(14.8 M reader + 0.46 M per-token β; 3,000 steps, 37 min),
+`run_followup.sh reader`, `ci/followup_ci.py reader`; outputs `runs/delta-rule/reader/`.
+
+Training: val CE fell 5.0 → ~2.2 within 250 steps **equally with the right
+and a wrong memory**; right − wrong gap stayed within ±0.02 nats for all
+3,000 steps (margin 0.5 never approached). Selected checkpoint: step 2,750
+(mean gap +0.019).
+
+Eval (1,024 questions, EM; plain Qwen 17.1; closed-book with the reader
+installed 17.1):
+
+| N | memory | shuffled | cf (follow) | m − shuf | vs V1 LoRA reader | vs V2 step B |
+|---|---|---|---|---|---|---|
+| 1 | 25.7 | 25.0 | 25.2 (0.0) | +0.7 [−0.6, +2.1] | −28.4 [−31.8, −25.0] | −22.9 |
+| 4 | 24.1 | 23.5 | 24.2 (0.0) | +0.6 [−0.7, +1.9] | −17.3 | −0.9 [−4.5, +2.5] |
+| 16 | 23.3 | 23.4 | 23.6 (0.0) | −0.1 | −3.1 | +12.8 |
+| 64 | 21.6 | 22.1 | 21.9 (0.0) | −0.5 | +5.7 [+3.3, +8.0] | +17.6 |
+
+By the registered reading: **does not retrieve at any N** (memory ≈
+shuffled ≈ counterfactual, follow 0); worse than the V1 LoRA reader at
+N 1 / 4. The +4.5 to +8.6 over plain Qwen is content-independent (the
+same with shuffled memory): the reader learned a generic answer prior, the
+same shortcut as the original Variant 2, despite the right/wrong hinge.
+(Its higher numbers than V1/V2 at N 16–64 are this prior, not retrieval.)
+
+Likely cause (not tested): the reader's queries start from a random MLP
+over the layer output, while the working V1 reader uses Qwen's own
+pre-trained query projections, which already match Qwen's keys. With a
+zero-initialised output, the matching gets almost no gradient before the
+content-free prior is learned (~250 steps). Candidate fixes: initialise
+hop 1 from Qwen's own query projection; add a direct retrieval loss on the
+query (answer-token / right-passage key); control = V1 LoRA recipe trained
+on SQuAD (separates data from reader design).
+
+## 2026-11-30 — Control: option-2 recipe trained on SQuAD: result
+
+README amendment 2026-11-30 (control). `run_followup.sh lora-squad`,
+`ci/followup_ci.py lora-squad`; outputs `runs/delta-rule/lora-squad/`. Training
+~6 min; val (SQuAD) right vs wrong memory at N 1: 4.41 / 4.89 at step 0
+(Qwen's own queries already separate them), 0.56 / 2.97 at step 2,000.
+
+| N | memory | shuffled | cf (follow) | m − shuf | vs option 2 (TriviaQA-trained) | vs plain Qwen 17.1 |
+|---|---|---|---|---|---|---|
+| 1 | **59.0** | 8.6 | 3.4 (24.4) | +50.4 [+47.1, +53.6] | **+4.9 [+1.6, +8.2]** | +41.9 |
+| 4 | 39.8 | 8.2 | 7.3 (4.8) | +31.6 | −1.6 [−5.0, +1.8] | +22.8 |
+| 16 | 25.0 | 11.8 | 12.2 (0.4) | +13.2 | −1.5 [−4.3, +1.5] | +7.9 [+5.2, +10.7] |
+| 64 | 11.2 | 9.6 | 8.8 (0.1) | +1.7 [−0.3, +3.7] | −4.7 | −5.9 |
+
+Closed-book with the SQuAD LoRA and no memory: 17.4 (plain 17.1; step B's
+WikiText reader dropped it to 7.8). Answerable subset at N 1: 64.6 vs
+option 2's 56.5 (+8.0 [+3.7, +12.6]).
+
+By the registered reading: retrieves at N 1 and reaches 109% of option 2
+(≥ 75% needed) → **non-TriviaQA data is not the obstacle; Variant R's
+failure is the reader design** (queries from scratch). This run is also
+the strongest Variant-2-compliant result so far (no TriviaQA in training,
+calibration or selection): retrieves up to N 16, useful vs plain Qwen up
+to N 16, follows answer swaps at N 1 (24.4%), keeps closed-book intact.
+With a wrong memory it answers from that memory (shuffled 8.6 < closed-book
+17.4): it trusts the memory more than option 2 does (18.4). No unrelated-
+memory control model was trained (registered).
+
+## 2026-11-30 — Reader v2 (QueryReader from Qwen's own query, SQuAD-trained): result
+
+README amendment 2026-11-30 (reader v2). `QueryReader` in
+`src/memwmlm/models/delta_reader.py` (13.9 M trainable incl. gates + 0.46 M
+per-token β), hooked into the V1 read via `DeltaMemoryQwen.query_reader`;
+`train_lora_banks.py --reader2 --retrieval-weight {0.1, 0}`,
+`run_followup.sh reader2`, `ci/followup_ci.py reader2`; outputs `runs/delta-rule/reader2/`.
+Training ~6 min each. SQuAD val CE right / wrong at N 1, step 2,000:
+0.42 / 3.02 (λ 0.1), 0.50 / 2.91 (λ 0); control 0.56 / 2.97.
+
+| N | v2 λ 0.1: mem / shuf / cf (follow) | vs SQuAD LoRA control | v2 λ 0: mem | vs control | λ 0.1 − λ 0 |
+|---|---|---|---|---|---|
+| 1 | 56.9 / 6.8 / 5.3 (20.3) | −2.1 [−4.9, +0.7] | 56.3 | −2.6 [−5.4, +0.1] | +0.6 [−2.0, +3.1] |
+| 4 | 39.5 / 8.2 / 8.2 (4.0) | −0.4 [−3.5, +2.6] | 40.8 | +1.0 [−2.1, +4.0] | −1.4 [−4.2, +1.5] |
+| 16 | 23.8 / 11.6 / 13.1 (0.2) | −1.2 [−3.7, +1.4] | 24.2 | −0.8 [−3.4, +1.9] | −0.4 [−2.8, +2.1] |
+| 64 | 7.4 / 6.1 / 5.5 (0.0) | −3.8 [−5.9, −1.8] | 4.4 | −6.8 [−8.9, −4.9] | +3.0 [+1.4, +4.7] |
+
+Closed-book with the reader, no memory: 17.1 (= plain Qwen; an empty
+memory changes nothing by construction). Retrieves (memory > shuffled and
+> cf, CI > 0) at N 1 / 4 / 16 for both; at N 64 only marginally (λ 0.1:
+vs cf +2.0 [+0.7, +3.2], vs shuffled CI touches 0). Answerable subset at
+N 1: 62.1 (λ 0.1) / 60.7 (λ 0) vs control 64.6.
+
+By the registered reading: **not better than the control**; the CIs
+include 0 at N 1 / 4 / 16, but at N 64 it is worse (CI < 0), so under the
+rule as written ("comparable" only if the CIs include 0) the verdict is
+**worse**, driven by N 64 (where the control itself is below plain Qwen).
+Retrieval loss: λ 0.1 > λ 0 with CI > 0 at N 64 (+3.0) → by the rule it
+"helps", but only there, and the effect is small. Conclusion: starting
+the queries from Qwen's own query projection is what makes a separate
+reader work (Variant R → v2: from no retrieval to ≈ the control); the
+extra machinery (second hop, match-dependent gate, output correction, 14 M
+vs 1.8 M parameters) adds nothing measurable over the rank-8 LoRA on q/o.
+The limit at many passages is not fixed by a better reader of this kind.
+
+## 2026-11-30 — Reader v2 with the bigger memory (config B): result
+
+README amendment 2026-11-30 (reader v2 + config B). `run_followup.sh reader2-b`,
+`ci/followup_ci.py reader2-b`; outputs `runs/delta-rule/reader2-b/`. Training ~40
+min (expanded reads recomputed in backward; peak ~15.5 GB). SQuAD val CE
+right / wrong at step 2,000: N 1 0.49 / 3.31, N 16 1.92 / 3.11.
+
+| N | mem | shuf | cf (follow) | m − shuf | vs v2 D 128 | vs plain Qwen 17.1 | vs option 2 + DPFP |
+|---|---|---|---|---|---|---|---|
+| 1 | 57.8 | 5.8 | 4.9 (21.5) | +52.1 | +0.9 [−1.9, +3.7] | +40.7 | +4.6 [+1.2, +8.0] |
+| 4 | 40.3 | 6.9 | 6.5 (5.6) | +33.4 | +0.9 [−2.1, +3.9] | +23.2 | −0.9 [−4.2, +2.4] |
+| 16 | 26.4 | 15.0 | 14.6 (0.1) | +11.3 | +2.5 [+0.0, +5.1] | +9.3 [+6.6, +12.0] | −0.6 [−3.2, +2.1] |
+| 64 | 16.7 | 13.9 | 15.0 (0.0) | +2.8 [+0.8, +4.9] | **+9.3 [+7.0, +11.4]** | −0.4 [−2.8, +2.1] | −2.2 [−4.7, +0.1] |
+
+Closed-book with the reader, no memory: 17.1. By the registered reading:
+**bigger memory helps the reader** (N 64: +9.3, CI > 0; N 16 +2.5, CI
+touches 0) but **does not solve the drop**: at N 64 memory equals plain
+Qwen (−0.4 [−2.8, +2.1]). As expected from the interference diagnostic:
+storage space matters only at N 64; from N 1 to 16 the curve (57.8 →
+40.3 → 26.4) is the same as at D 128 and as with the exact write, so the
+limit is the linear read's matching (each read is a sum over all stored
+passages), not storage. Equal to option 2 + DPFP (TriviaQA-trained) within
+CI at N 4–64 and better at N 1: the best V2-compliant result at N 64.
+
+## 2026-12-01 — Slotted memory with learned routing (shared addresses): result
+
+README amendments 2026-12-01 (design + router-input correction).
+`SlotRouter` / `agreement_loss` / `balance_loss` in
+`src/memwmlm/models/delta_reader.py`, `DeltaMemoryQwen._slot_read` /
+`build_slotted_state`, `run_banks.py` (`slotted_state`, `mean_hidden`,
+`read_slot` / `slot_hit` in records), `train_lora_banks.py --slots 16`,
+`run_followup.sh slots`, `ci/followup_ci.py slots`; outputs `runs/delta-rule/slots/`.
+Training ~25 min (peak ~10 GB). Smoke run first showed full collapse (one
+slot, cosine 0.98–0.999 between texts after LN) → per-type
+standardisation (amendment), after which routing started spread (largest
+share 0.14) and stayed so (0.29–0.34 from step 500). Validation slot
+accuracy (32 prompts per N, noisy) 0.78 / 0.88 / 0.81 / 0.78 at step 2,000.
+
+| N | mem | shuf | cf (follow) | m − shuf | vs plain Qwen 17.1 | vs v2 D 4,096 (same size) | vs v2 D 128 | slot acc. (EM hit / miss) |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 53.0 | 12.8 | 5.8 (17.2) | +40.2 | +35.9 | −4.8 [−8.0, −1.6] | −3.9 | 72.1% (59.2 / 37.1) |
+| 4 | 42.9 | 11.3 | 8.8 (10.0) | +31.5 | +25.8 | +2.5 [−0.9, +6.1] | +3.4 [−0.1, +6.9] | 71.9% (51.5 / 20.8) |
+| 16 | **32.6** | 15.4 | 15.5 (1.6) | +17.2 | +15.5 | **+6.2 [+3.3, +9.3]** | +8.8 | 71.9% (38.0 / 18.8) |
+| 64 | **21.7** | 18.6 | 18.3 (0.0) | +3.1 [+1.1, +5.2] | **+4.6 [+2.0, +7.2]** | **+5.0 [+2.5, +7.5]** | +14.3 | 71.8% (24.4 / 14.9) |
+
+Closed-book with router + reader, no memory: 17.1. By the registered
+reading: **slots help** (vs the same-size D 4,096 memory: +6.2 at N 16,
++5.0 at N 64, CI > 0) and **beat the drop at N 64** (memory > plain Qwen,
++4.6 [+2.0, +7.2]) — the first V2-compliant memory that is useful at 64
+passages. Slot accuracy ~72% at every N (> 50%, so routing works but is
+the main remaining loss). Caveats: (1) N 1 is worse (−4.8): a wrong slot
+pick reads a nearly empty memory (EM 37.1 when missed vs 59.2 when hit);
+(2) at N 64 the retrieval part is small (memory − shuffled +3.1); shuffled
+memory itself is 18.6, 1.5 above plain Qwen, so part of the gain over
+plain Qwen is content-independent; (3) even with the right slot, EM falls
+with N (59 → 52 → 38 → 24): passages sharing a slot still interfere
+(largest slot ~30% of passages, ~19 of 64). One seed.
+
+## 2026-12-01 — Empty-slot mask at read: result
+
+README amendment 2026-12-01 (eval only, same checkpoint). `run_banks.py
+--mask-empty-slots`, `run_followup.sh slots-mask`, `ci/followup_ci.py slots-mask`; outputs
+`runs/delta-rule/slots/eval-mask/`.
+
+| N | masked | unmasked | masked − unmasked | vs v2 D 4,096 | vs plain Qwen 17.1 | m − shuf | slot acc. (EM hit / miss) |
+|---|---|---|---|---|---|---|---|
+| 1 | **57.5** | 53.0 | +4.5 [+2.4, +6.4] | −0.3 [−3.3, +2.8] | +40.4 | +44.7 | 100% (57.5 / –) |
+| 4 | **45.6** | 42.9 | +2.7 [+1.3, +4.2] | **+5.3 [+1.8, +8.8]** | +28.5 | +32.0 | 80.7% (50.8 / 23.7) |
+| 16 | 32.3 | 32.6 | −0.3 [−1.1, +0.5] | **+6.0 [+2.9, +9.0]** | +15.2 | +16.3 | 72.9% (37.3 / 18.8) |
+| 64 | 21.6 | 21.7 | −0.1 [−0.6, +0.4] | **+4.9 [+2.4, +7.4]** | +4.5 [+1.9, +7.1] | +3.1 [+1.1, +5.3] | 71.9% (24.2 / 14.9) |
+
+By the registered reading: **the mask fixes the N 1 cost** (+4.5 over
+unmasked, CI > 0; equal to v2 D 4,096, CI includes 0). It also helps at
+N 4 (+2.7; some slots are empty with 4 passages) and changes nothing at
+N 16 / 64, as expected. The masked slotted memory is now equal to or
+better than the one-state D 4,096 memory of the same size at every N
+(better at N 4 / 16 / 64, CI > 0) and above plain Qwen at every N. Same
+checkpoint, no retraining.
+
+## 2026-12-01 — Keys built for the linear read (key shift, learned key writer): result
+
+README amendment 2026-12-01. `run_followup.sh keys`, `ci/followup_ci.py keys`; outputs
+`runs/delta-rule/keys/`. Both runs = masked slotted setup, retrained
+(2,000 steps, SQuAD); eval with `--mask-empty-slots`. Baseline S16m.
+
+| N | S16m | KS (shift 0.5) | KS − S16m | KW (learned, width 4) | KW − S16m | KW − KS |
+|---|---|---|---|---|---|---|
+| 1 | 57.5 | 55.9 | −1.7 [−4.7, +1.4] | 50.1 | **−7.4 [−10.4, −4.3]** | −5.8 [−8.9, −2.6] |
+| 4 | 45.6 | 44.7 | −0.9 [−4.2, +2.5] | 41.8 | −3.8 [−7.0, −0.5] | −2.9 [−6.2, +0.2] |
+| 16 | 32.3 | 31.6 | −0.7 [−3.6, +2.1] | 30.2 | −2.1 [−5.0, +0.6] | −1.5 [−4.3, +1.4] |
+| 64 | 21.6 | 21.3 | −0.3 [−2.7, +2.1] | 19.9 | −1.7 [−4.0, +0.7] | −1.4 [−4.0, +1.3] |
+
+Shuffled / counterfactual EM: S16m 12.8 / 5.7 (N 1) … 18.5 / 18.6 (N 64);
+KS 12.3 / 6.0 … 15.8 / 15.9; KW 9.2 / 3.1 … 14.3 / 15.7. All memories
+beat shuffled (CI > 0) and plain Qwen at every N. Slot accuracy: KS
+100 / 81.2 / 73.6 / 73.1%, KW 100 / 81.6 / 67.4 / 64.8%.
+
+By the registered reading: **neither run is better** (N 1 CI not > 0);
+**order does not help** (KS ≈ S16m at every N); **learned keys do not help
+beyond order** — they are worse (KW − KS −5.8 at N 1, CI < 0).
+
+- On SQuAD validation both runs *do* fit better at N 1 (val loss S16
+  0.85, KS 0.65, KW 0.79 at step 2,000) and rely on memory more (wrong-
+  memory loss 3.19 / 3.32 / 3.67). The gain does not transfer to
+  TriviaQA: the learned key writer specialises to SQuAD (it adds 22M
+  trainable parameters to 14M). This is a train/test domain gap, not a
+  failure to train.
+- Lower shuffled / counterfactual EM for KW means its read moves Qwen
+  further from its prior (more harm from a wrong memory), with no gain
+  from the right one.
+- Fits the registered caveat: Qwen's later-layer keys already carry
+  previous-token information from the passage's own attention, so an
+  explicit shift adds nothing. The gap to context at N 1 is then not
+  order in the keys; the remaining candidate is the sharpness of the read
+  (linear vs softmax), which these runs did not change. One seed.
+
+## 2026-12-01 — Sharpness diagnostic at N 1: result
+
+README amendment 2026-12-01. `run_followup.sh sharpness`, `ci/followup_ci.py sharpness`;
+outputs `runs/delta-rule/sharpness/`. Frozen Qwen; uncompressed store of
+the own passage; memory weight from Qwen's joint softmax, sink token's
+weight kept, content weight split by the kernel. EM, 1,024 eval
+questions (context 70.9; masked slotted memory 57.5):
+
+| arm | what changes | EM | vs A |
+|---|---|---|---|
+| A softmax_rope | Qwen's own read | **68.3** | — |
+| B softmax_free | no positions | 60.0 | −8.3 [−10.4, −6.2] |
+| C softmax_unit | no positions, no key lengths | 49.4 | −18.8 [−21.7, −16.0] |
+| D softmax(s·cos), s 3 / 10 / 30 / 100 | linear memory's key space, sharpened | 24.6 / 43.2 / **46.6** / 42.8 | best −21.7 |
+| E (1 + cos)ᵖ, p 1 / 2 / 4 / 16 / 64 | polynomial kernel | 21.1 / 22.5 / 25.3 / 43.9 / **44.0** | best −24.2 |
+
+Development finding (registered before the run): the passage's first
+written token is an attention sink (80–97% of the memory weight at the
+last prompt token in most layers; value ~0). Dropping it alone makes
+Qwen answer nothing; kernels that ignore it give 0 EM.
+
+By the registered reading:
+- **positions cost 8.3** (A − B, CI > 0);
+- **key lengths cost 10.5** (B − C, +10.5 [+8.0, +13.1]);
+- **sharpness matters**: best E − E1 = +22.9 [+19.4, +26.4] (≥ 10);
+- **the feature-map route is not feasible**: E2 is −21.6 [−25.1, −18.2]
+  below the best E (p 2 ≈ p 1). Only p ≥ 16 helps, which no feature-map
+  state can store at D 128. A sharp read needs a softmax store (hybrid).
+- Even fully sharp, the linear memory's key space (centred, unit length,
+  no positions) tops out at ~44–47 untrained, below C. The trained masked
+  slotted memory (57.5) is already above that: the trained reader recovers
+  part of what this key space loses.
+- Gap decomposition at N 1, untrained: Qwen's read 68.3 → −8 positions →
+  −11 key lengths → −3 to −5 normalisation/centring with a sharp kernel →
+  −23 to −25 for a blurry (linear-like) kernel. So a hybrid store should
+  keep Qwen's raw RoPE keys (positions and lengths) and the sink, not
+  just a sharper kernel on our keys.

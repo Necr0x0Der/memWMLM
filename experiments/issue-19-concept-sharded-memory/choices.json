@@ -1,0 +1,13 @@
+{
+  "layer": 9,
+  "norm": "zscore",
+  "tau": 0.5,
+  "k": 1,
+  "stage0_rule": "max recall@2 s.t. coverage@2 <= 32.0",
+  "calibration_em_by_k": {
+    "1": 35.83984375,
+    "2": 35.3515625,
+    "4": 30.6640625
+  },
+  "stage0_file": "runs/concept-sharded/stage0_calibration.json"
+}

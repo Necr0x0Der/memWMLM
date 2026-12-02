@@ -82,7 +82,7 @@ def main() -> None:
                               ensure_ascii=False, sort_keys=True) + "\n"
             handle.write(line)
             digest.update(line.encode())
-    texts = [json.loads(l) for l in args.output.read_text().splitlines()]
+    texts = [json.loads(l) for l in args.output.read_text(encoding="utf-8").split("\n") if l]
     stats = {}
     for kind in ("passage", "cf_passage", "question"):
         sel = [t for t in texts if t["kind"] == kind]

@@ -19,7 +19,7 @@ from memwmlm.memory.concept_index import paired_bootstrap
 def load(path: Path) -> dict[str, dict]:
     if not path.exists():
         return {}
-    return {r["question_id"]: r for r in (json.loads(l) for l in path.read_text().splitlines() if l)}
+    return {r["question_id"]: r for r in (json.loads(l) for l in path.read_text(encoding="utf-8").split("\n") if l)}
 
 
 def em(recs: dict[str, dict], ids: list[str]) -> float:
@@ -108,7 +108,7 @@ def main() -> None:
         print("\n## Layouts\n\n| instance | variant | layout | states | total state GB | replication | passages/state mean/p50/p90/max | tokens/state mean/p90/max |")
         print("|---|---|---|---:|---:|---:|---|---|")
         seen = {}
-        for l in layouts.read_text().splitlines():
+        for l in filter(None, layouts.read_text().split("\n")):
             r = json.loads(l)
             seen[(r["instance"], r["variant"], r["layout"])] = r
         for (inst, variant, name), r in seen.items():

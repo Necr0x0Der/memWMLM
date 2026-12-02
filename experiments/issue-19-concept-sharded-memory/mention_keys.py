@@ -38,7 +38,7 @@ def main() -> None:
     model = AutoModelForCausalLM.from_pretrained(args.model, revision=args.revision, dtype=torch.bfloat16,
                                                  local_files_only=True).to(args.device).eval()
     sink = tok.convert_tokens_to_ids("<|endoftext|>")
-    texts = [json.loads(l) for l in args.texts.read_text(encoding="utf-8").splitlines()]
+    texts = [json.loads(l) for l in args.texts.read_text(encoding="utf-8").split("\n") if l]
     enc = [tok(t["text"], add_special_tokens=False, return_offsets_mapping=True) for t in texts]
 
     mention_rows = []  # (text index, mention index, last token position incl. sink)

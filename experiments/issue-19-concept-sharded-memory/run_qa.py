@@ -174,7 +174,7 @@ def run_instance(env: Env, table: KeyTable, instance: Instance, variant: str, si
         layout = layouts[layout_name]
         out = out_dir / variant / f"{cell}-{size_tag}.jsonl"
         out.parent.mkdir(parents=True, exist_ok=True)
-        done = {json.loads(l)["question_id"] for l in out.read_text().splitlines() if l} if out.exists() else set()
+        done = {json.loads(l)["question_id"] for l in out.read_text(encoding="utf-8").split("\n") if l} if out.exists() else set()
         todo = [q for q in instance.questions if q["question_id"] not in done]
         if not todo:
             continue
@@ -287,7 +287,7 @@ def main() -> None:
             "dirty": bool(git("status", "--porcelain")), "torch": torch.__version__,
             "banks_manifest_sha256": hashlib.sha256((args.banks_dir / "manifest.json").read_bytes()).hexdigest(),
             "texts_sha256": hashlib.sha256(args.texts.read_bytes()).hexdigest()}
-    (args.output_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
+    (args.output_dir / f"meta-{'-'.join(args.variants)}-{args.split}.json").write_text(json.dumps(meta, indent=2) + "\n")
 
     if args.closed_book:
         questions = calibration_qids(args.banks_dir) if args.split == "calibration" else \

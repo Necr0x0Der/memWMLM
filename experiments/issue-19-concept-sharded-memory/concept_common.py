@@ -23,6 +23,17 @@ GLOBAL_DIR = Path("runs/delta-rule/global-v1")
 WORK_DIR = Path("runs/concept-sharded")
 
 
+_KEYS_CACHE: dict[str, dict] = {}
+
+
+def _load_keys(path: Path) -> dict:
+    key = str(path.resolve())
+    if key not in _KEYS_CACHE:
+        _KEYS_CACHE.clear()
+        _KEYS_CACHE[key] = torch.load(path, map_location="cpu")
+    return _KEYS_CACHE[key]
+
+
 class KeyTable:
     """Mention / text-end keys of one (layer, normalisation), transformed and unit length.
 
@@ -34,10 +45,10 @@ class KeyTable:
                  device: str = "cuda", source: str = "context") -> None:
         if norm not in ("center", "zscore") or source not in ("context", "isolated"):
             raise ValueError((norm, source))
-        data = torch.load(keys_path, map_location="cpu")
+        data = _load_keys(keys_path)
         self.layer, self.norm, self.device = layer, norm, device
         li = data["layers"].index(layer)
-        self.texts = [json.loads(l) for l in texts_path.read_text(encoding="utf-8").splitlines()]
+        self.texts = [json.loads(l) for l in texts_path.read_text(encoding="utf-8").split("\n") if l]
         self.row = {t["id"]: i for i, t in enumerate(self.texts)}
         mention_text = data["mention_text"]
         first = {}

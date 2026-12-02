@@ -224,6 +224,41 @@ Caveats (open): (1) the sentence targets are shorter than whole passages, so `me
 
 **Decision (forward, open): pause repro.** Two options are on the table: (a) stop the reproduction line for now and move to the semantic-memory / quiz direction (the 2026-11-01 follow-up), or (b) keep reproduction but switch from WikiText to *cleaner* texts (pre-processed, header-stripped) that better fit the dense per-position reproduction target. No architecture change is decided; the position-aligned writer/reader, the selective-repro modes added to training/eval/baseline, and the `--init-checkpoint` transfer all stay as-is. The selective-repro eval (`evaluate_repro_memory.py` / `evaluate_repro_baseline.py` with `--sentence-mode random --whole-prob 0.0`) remains the way to score any future repro checkpoint on matched per-position questions.
 
+## 2026-11-16 — Issue #6 (delta-rule memory on TriviaQA): negative for both variants (updated 2026-11-18 with the code review and capacity test, before commit)
+
+Issue: https://github.com/Necr0x0Der/memWMLM/issues/6. Experiment: `experiments/issue-6-delta-rule-memory/` (protocol and dated amendments in its `README.md`, raw log `NOTES.md`, summary `RESULTS.md`). A write-once delta-rule memory over 4,342 TriviaQA passages (183,667 tokens) does not let frozen Qwen3-1.7B answer held-out questions better than closed-book (dev_in 18.2 %), while BM25@1 RAG over the same corpus reaches 52.3 % (+34.2 [+29.3, +39.3]).
+
+- **Variant 1 (existing Qwen W_Q/W_K/W_V):** a small answer-dependent signal exists for 1–4 written passages (shrinking with N) and is gone at 16. At corpus scale the frozen delta read destroys generation (0 %); Hebbian is neutral. Adaptation is required but does not suffice: trained gates and LoRA r8 gains (up to +6.4) are identical with an empty or answer-swapped memory, i.e. plain fine-tuning. Expanding keys with DPFP to D = 512–4096 (4–32× the state) changes nothing at corpus scale (also when D = 4096 is rerun with both fixes below: below closed-book on both models); a small-bank test (after fixing a dropped first token and uncentred expanded queries) shows 32× more key space does not extend the content signal beyond N = 1, though it makes the read far less harmful. So the frozen read itself is limiting; capacity is not ruled out at corpus scale (184k written tokens exceed every tested key size).
+- **Variant 2 (new writer W_K/W_V and reader W_Q trained on WikiText cloze, never on TriviaQA):** at d ∈ {512, 1024, 2048, 4096} it learned a content-independent prior (same loss with right or unrelated memory), not retrieval. Pre-declared development fixes (shifted values, small banks, learned S0, input standardisation against the layer-14 massive activation, few-shot format) produced a small content effect for 1–4 stored sentences only; the pre-declared decision rule failed at N = 64, so V2 is reported negative.
+- **Qwen3-4B (optional check, criterion fixed before results):** same at corpus scale (closed-book 35.2 %, BM25@1 60.5 %; no frozen, adapted, expanded-key or V2 (d 512–4096) memory beats its answer-swapped memory; LoRA's +1.8 is matched with `S = 0`). Two differences: on small banks the frozen answer-dependent signal is stronger at N = 1 (+10 vs shuffled); a first run also met the criterion at 16 passages, but this did not replicate after the first-token fix, and the read lowers EM from 33.8 to about 5 % at N = 16; and the final V2b configuration passes its WikiText rule but scores 8.4 % on TriviaQA dev_in (closed-book 35.2 %).
+- No memory condition ever reproduced a counterfactual (swapped) answer (follow ≤ 0.1 %; 25–32 % with the same passage in context). Gains of every memory condition are equal on dev_in (passage written) and dev_out (not written).
+
+**Decision (forward, open):** do not build on these delta-rule memories as a factual store. Reusable: the exact chunk-parallel delta rule (`memwmlm.memory.delta_rule`), the global-memory protocol with dev_in/dev_out/counterfactual groups, and the right-vs-wrong-memory probe as a cheap positive control for any trained memory interface. Untested: other training objectives (contrastive right-vs-wrong, retrieval pre-training), multi-layer reads, V2b trained at large N.
+
+## 2026-11-26 — Issue #6 follow-up: delta-rule memory works on small banks once the read is trained (revises the 2026-11-16 entry for small memories)
+
+Experiment: `experiments/issue-6-delta-rule-memory/` (`RESULTS.md` "Answer" and "Follow-up: small banks with training"; every step pre-registered as a dated `README.md` amendment, 2026-11-19 → 2026-11-25). Qwen3-1.7B, banks of N TriviaQA passages (1,024 eval questions), one seed. The 2026-11-16 corpus-scale conclusion (4,342 passages) is unchanged.
+
+- **Variant 1 + trained reader:** rank-8 LoRA on q/o, gates and a learned per-token write strength β, trained on TriviaQA-train banks (disjoint from eval); memory written by frozen Qwen. Memory EM 54.1 / 41.4 / 26.5 at N = 1 / 4 / 16 vs 20.2 closed-book with the same LoRA; beats shuffled and answer-swapped memories and a control LoRA trained with unrelated memory (CIs > 0). With 4,096-wide keys it still retrieves at N = 64 but is no better than closed-book there. Swapped memory removes the right answer but is rarely repeated (follow ≤ 4%).
+- **Variant 2, step B:** writer = Qwen's own k/v projections + rank-8 LoRA, reader = q/o LoRA, trained on WikiText cloze only. Retrieves at N = 1–64 (memory > shuffled and swapped); 48.5 / 25.0 at N = 1 / 4 vs plain Qwen closed-book 17.1; follows swapped answers (27.6% at N = 1). Its reader lowers closed-book recall to 7.8.
+- **Passages in context** beat every memory (LoRA: 67.3 at N = 1, 64.7 at N = 64); memory reaches ~80% of context at N = 1, ~40% at 16.
+- Frozen-read sanity checks: storage works (near-lossless with whitened + DPFP keys up to 64 passages); the untrained linear read cannot pick the answer out of a passage.
+
+**Decision (forward, open):** a trained delta-rule read is a working memory for a few passages, not a factual store. Building on it needs: scaling past 16–64 passages, a V2 reader that does not damage closed-book recall, more seeds and Qwen3-4B.
+
+## 2026-12-02 — Issue #6 follow-up: what limits the delta-rule read; slotted memory (adds to the 2026-11-26 entry)
+
+Experiment: `experiments/issue-6-delta-rule-memory/` (`RESULTS.md` "Update 2026-12-02" and the follow-up sections from 2026-11-26; every step pre-registered as a dated `README.md` amendment). Qwen3-1.7B, banks of N TriviaQA passages (1,024 eval questions), one seed. Trained only on SQuAD (no TriviaQA in training, calibration or selection).
+
+- **The read, not the write, limits memory.** A lossless (least-squares) write gives no gain at the primary point (D 4,096, N 1: −1.7 [−4.7, +1.4]) and does not slow the drop with N.
+- **A separate reader must start from Qwen's own query.** One with queries learned from scratch (Variant R) learned a content-free prior. One starting from Qwen's query (reader v2) equals a SQuAD-trained LoRA + β control (59.0 / 39.8 / 25.0 / 11.2 at N 1 / 4 / 16 / 64) at N 1–16 and keeps closed-book recall.
+- **Slots fix part of the drop with N.** 16 delta-rule slots (same size as one D 4,096 state) with learned routing, plus an empty-slot mask at read, give 57.5 / 45.6 / 32.3 / 21.6. That is better than one state at N 4–64 (+5 to +6, CIs > 0) and above plain Qwen (17.1) at every N. It is the best memory without TriviaQA training. Routing (72–81% right at N ≥ 4) is the main remaining loss there.
+- **The gap to context at N 1 (~13 EM) is the linear read.**
+  - Order in the keys (key shift) and learned keys (width-4 key network) give no gain; the learned keys overfit SQuAD.
+  - A no-training diagnostic over an uncompressed store gives 68.3 for Qwen's own read. Removing positions costs 8.3, and removing key lengths another 10.5. A linear-like kernel loses ~47; a degree-2 polynomial is no better.
+  - Qwen keeps an attention sink inside the memory (the passage's first token) that a read must preserve.
+
+**Decision (forward, open):** stop tuning the linear read and the keys. A fixed-size linear state cannot provide the sharp, positional read that context gets. The proposed next design is a two-level memory: learned routing selects the passage, then a small softmax store of that passage's own Qwen keys/values (with positions and the sink) is read by normal attention. To be tested first, without training: how few stored tokens per passage keep most of the 68.3. Reusable: `memwmlm.models.delta_reader` (`QueryReader`, `SlotRouter`, agreement/balance losses) and the `--knn-kernel` sharpness diagnostic.
 ## 2026-11-25 — Multi-commit versioned-fact probe (branch pushed; PR #17)
 
 A new branch `multicommit-memory` tests whether the position-aligned
@@ -264,3 +299,13 @@ Datasets are generated locally by
 Reusable code and documentation are under `experiments/multicommit-memory/`;
 checkpoints under `runs/` remain local/ignored.
 
+## 2026-12-02 — Issue #19: concept-sharded delta memory (branch `issue-19-concept-sharded-memory`, builds on PR #15)
+
+Issue: https://github.com/Necr0x0Der/memWMLM/issues/19 (design, amendment 2026-12-02), discussion in #18. Experiment: `experiments/issue-19-concept-sharded-memory/` (`README.md` with the protocol lock, `RESULTS.md`). Qwen3-1.7B frozen, PR #15 Variant 1 per-token-beta reader (retrained; reproduces PR #15's N = 1 / 4 / 16 / 64 numbers within about 1.5 points), TriviaQA fact passages, k = 1 state read.
+
+- One global delta state collapses with corpus size (EM 27.1 / 14.9 / 9.9 / 0.6 / 0.0 at 16 / 64 / 256 / 1,024 / 4,342 passages; closed-book 19.5). Concept-sharded states with concept-key routing keep 43.5 / 40.3 / 37.0 / 33.1 / 29.3. The pre-declared success criteria (beats G, random states, shuffled/gold-ablated and answer-swapped corpora with CIs > 0; retention 0.60 > 0.5 at 64 passages) are met.
+- The gain comes from small states, not from concept grouping: random partitions with the same state sizes read through the same gold-gated routing score the same (concept - random grouping: -0.7 to +3.3, CI above 0 in one of five sizes). EM with the gold passage in the read state falls with the number of passages in the state (about 55 for 1, 40 for 2-4, 25-35 for 5-16, 15-20 for 17-64, below 15 for 65 or more).
+- Concept routing (spaCy mentions, Qwen layer-9 mention keys) is a separate loss of 10-13 points that does not grow with corpus size, and is worse than BM25 over per-passage states at every size (-7 to -13). Sharing states in concept nodes costs nothing relative to per-passage states under the same routing.
+- Memory: 9,677 states of 14.7 MB (142 GB) for 4,342 short passages, about 3 times the raw K/V of those passages (estimate). Not a practical memory in this form.
+
+**Decision (forward, open):** concept addressing over delta states is not shown to help beyond partitioning; the open parts are the keys (learned or KG-linked) and the reader (several states, larger states). Single seed in the lock, three seeds for the main differences; Qwen3-1.7B only.

@@ -309,3 +309,13 @@ Issue: https://github.com/Necr0x0Der/memWMLM/issues/19 (design, amendment 2026-1
 - Memory: 9,677 states of 14.7 MB (142 GB) for 4,342 short passages, about 3 times the raw K/V of those passages (estimate). Not a practical memory in this form.
 
 **Decision (forward, open):** concept addressing over delta states is not shown to help beyond partitioning; the open parts are the keys (learned or KG-linked) and the reader (several states, larger states). Single seed in the lock, three seeds for the main differences; Qwen3-1.7B only.
+
+## 2026-12-03 — Issue #19 closed: concept-sharded delta memory is a diagnostic, not a memory (corrects the interpretation of the 2026-12-02 entry above)
+
+The 2026-12-02 entry for #19 reports the pre-declared success criteria as met. They compared with the global state and the controls but contained no memory budget, so that entry must not be read as support for concept sharding. Verdict and tables: `experiments/issue-19-concept-sharded-memory/RESULTS.md` ("Verdict"); discussion in #18; closing comment in #19.
+
+- **Not supported:** a concept index over delta-rule states keeping small-bank accuracy as the corpus grows. EM 43-54 appears only when each state holds about one passage and the right state is handed to the reader (oracle cells); with real concept-key routing EM falls from 43.5 to 29.3 (16 to 4,342 passages), BM25 over per-passage states is better at every size (7-13 points), and grouping by concept is no better than random grouping of the same sizes. The check against the passage-support labels of PR #15 does not change this (on passages that answer, BM25 is 1-4 points below the ceiling and concept keys 8-19 points below it).
+- **Size:** 4,342 passages are 0.78 MB of text. A delta state is 14.7 MB regardless of content, so a state per passage is 64 GB (37 times Qwen3-1.7B at 8 bit) and the concept nodes 142 GB (84 times); raw K/V of all layers is 21.6 GB (13 times). Any per-token memory, and per-passage delta states, is the wrong unit (see #18).
+- **Established as a diagnostic:** interference grows with the number of passages in a state (EM about 55 for 1 passage, below 15 for 65 or more, with the gold passage in the read state); routing and the read are separate losses; in this setup the two failure modes of #18 are separable.
+
+**Decision (forward):** do not extend this experiment (more seeds, k > 1, KG keys, other models) and do not use per-node or per-passage delta states as a memory. Follow-ups belong to #18 (trained passage-level writer, index over a position-aligned cell memory) and must state a memory budget in their success criteria.

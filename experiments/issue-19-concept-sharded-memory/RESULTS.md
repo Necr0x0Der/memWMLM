@@ -1,15 +1,32 @@
 # Issue #19: results
 
-Date: 2026-12-02. Issue: https://github.com/Necr0x0Der/memWMLM/issues/19 (design and amendment), #18 (discussion),
-PR #15 (delta-rule memory, merged into this branch as a dependency). Protocol and the choices fixed before any
-evaluation run: `README.md`, `choices.json`. Full tables: `analysis_seed0.md`, `analysis_seeds.md`,
-`stage0_calibration.json`, `stage0_alignment.json`.
+Date: 2026-12-02, verdict revised 2026-12-03. Issue: https://github.com/Necr0x0Der/memWMLM/issues/19 (design and
+amendment), #18 (discussion), PR #15 (delta-rule memory, merged into this branch as a dependency). Protocol and
+the choices fixed before any evaluation run: `README.md`, `choices.json`. Full tables: `analysis_seed0.md`,
+`analysis_seeds.md`, `analysis_answerable.md`, `stage0_calibration.json`, `stage0_alignment.json`.
 
-## Answer
+## Verdict
 
-The pre-declared success criteria are **met**, but the decomposition says the gain comes from splitting the corpus
-into **small states and reading the right one**, not from grouping passages by concept, and concept routing with
-spaCy mentions and Qwen mention keys is **worse than BM25 text routing** on this benchmark.
+**The hypothesis is not supported, and the experiment is a diagnostic, not a step towards a memory.** The claim
+was that splitting the delta-rule memory into concept nodes, reached through a growing concept index, keeps the
+small-bank accuracy as the corpus grows.
+
+- With the state that holds the gold passage handed to the reader (oracle cells), small states keep EM at 39-54;
+  with real concept-key routing EM falls from 43.5 to 29.3 between 16 and 4,342 passages. One global state falls
+  from 27.1 to 0.0.
+- Concept routing (spaCy mentions, Qwen mention keys) is worse than BM25 over per-passage states at every size
+  (7-13 points), and grouping passages by concept does no better than random grouping of the same sizes. The issue's
+  own refutation clause (the concept index adds nothing over text selection) applies.
+- **Size makes it moot.** For 0.78 MB of text the layouts need 64 GB (a state per passage, 37 times Qwen3-1.7B at
+  8 bit) or 142 GB (concept nodes, 84 times). The pre-declared success criteria (better than the global state,
+  random states and the controls; retention above 0.5) were met, but they contained no memory budget, so "met"
+  is not support for concept sharding or for per-passage states as a memory. See #18 for why no memory should be
+  per-token and why per-passage delta states are the wrong unit.
+- What the experiment does establish: interference grows with the number of passages in a state; routing and the
+  read are separate losses; in this setup these effects are separable (the sub-question of #18).
+
+The tables and details below are unchanged from the first version of this file; only this verdict, the
+interpretation lines marked with the date and the handoff were revised.
 
 Setting: Qwen3-1.7B frozen, PR #15 Variant 1 reader (per-token-beta LoRA, retrained here), TriviaQA fact passages,
 exact match (EM), k = 1 state read, 1,024 eval questions (512 for global-v1 dev_in), seed 0 unless stated, paired
@@ -29,7 +46,7 @@ bootstrap 95% CIs (10,000 resamples, seed 20261111). Closed-book with the same r
 Cells and variants are defined in `README.md`. M = number of passages in the corpus a question is asked against
 (banks of consecutive eval questions); global = the 4,342-passage corpus of PR #15 (dev_in questions).
 
-## Pre-declared success criteria (README "Protocol lock")
+## Pre-declared success criteria (README "Protocol lock"; met, but without a memory budget)
 
 | criterion | M = 64 | global dev_in |
 |---|---|---|
@@ -165,6 +182,23 @@ Not supported:
 - Runs were made at commit `0c8968a` plus the uncommitted edits listed in the README (run_qa.py cells / variants,
   analysis scripts); the committed code contains them. Per-question predictions are local (`runs/`, ignored).
 
+## Passages that contain the answer but do not answer (check added 2026-12-03)
+
+PR #15 labelled every banks-v2 eval passage by whether it answers its question on its own (yes 573, partial 272, no
+179; `experiments/issue-6-delta-rule-memory/data/passage_support.jsonl`). Oracle cells count a hit whenever the gold
+passage is in the state, also for the "no" passages. `answerable.py` splits the results (`analysis_answerable.md`);
+EM, seed 0:
+
+| subset (n) | closed-book | P.O (ceiling) | P.T (BM25) | C.K (concept keys) |
+|---|---:|---:|---:|---:|
+| M = 64, passage answers (573) | 20.9 | 55.5 | 54.6 | 47.6 |
+| M = 64, does not answer (179) | 18.4 | 48.6 | 36.3 | 28.5 |
+| M = 1,024, passage answers (573) | 20.9 | 55.5 | 52.7 | 40.3 |
+| global, passage answers (284) | 22.2 | 54.9 | 50.7 | 35.9 |
+
+The ceiling is little affected (the reader extracts an answer string that is in the passage), and the ordering
+BM25 > concept keys holds on the answering passages: BM25 gets close to the ceiling (1-4 points below), concept keys lose 8-19 points (M = 64 to global).
+
 ## Relation to the PR #15 update of 2026-12-02
 
 After the runs above, PR #15 added a slotted memory with learned routing, a second reader, and diagnostics (see its
@@ -177,10 +211,13 @@ G, C.K and P.O at M = 16 unchanged (1,024 of 1,024 predictions identical on reru
 
 ## Handoff
 
+- Do not build on: delta-rule states per concept node or per passage as a memory (37-84 times the model for 0.78 MB
+  of text), and do not read the oracle cells (C.O, C.OK, R.O, R.OK, P.O) as memory performance: they are given the
+  right state.
 - Reusable: `concept_index.py` (index, layouts, routing, gated routing, bootstrap), `shard_writer.py` (streaming
-  state writer, tested against one-shot `build_state`), the cell/variant harness in `run_qa.py`.
-- Next, if pursued (not decided): learned or KG-linked keys evaluated against the gold-gated ceiling (C.OK) and BM25
-  (P.T); a reader trained on larger shared states or on several states; per-passage storage with raw K/V instead of
-  delta states; question-blind passage selection.
-- Do not assume: that C.K's loss against BM25 is caused by sharding (P.K shows the same loss without sharing), or that
-  the 142 GB node-state layout is a practical memory.
+  state writer, tested against one-shot `build_state`), the cell/variant harness in `run_qa.py`, the gold-gated
+  routing control, per-cell byte reporting in `layouts.jsonl` / `analysis_seed0.md`, and `answerable.py`.
+- Open and not tested here, to be handled in follow-ups of #18 if at all: learned or KG-linked keys, a trained
+  passage-level writer (one record per passage), an index or router over a position-aligned cell memory, multi-state
+  reads (k > 1), Qwen3-4B, question-blind passage selection. Any successor should carry a memory budget in its
+  success criteria (bytes per passage against text plus BM25 at about 180 bytes per passage).

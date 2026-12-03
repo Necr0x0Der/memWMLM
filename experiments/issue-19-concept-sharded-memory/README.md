@@ -106,5 +106,6 @@ for reader training):
 
 ## Status
 
-Evaluation finished for seed 0 (all sizes, variants and cells) and seeds 1 and 2 (subset above). Results:
-`RESULTS.md`.
+Finished and closed. Evaluation done for seed 0 (all sizes, variants and cells) and seeds 1 and 2 (subset above).
+The 2026-12-03 verdict (hypothesis not supported; diagnostic only; memory sizes of 37-84 times the model) is in
+`RESULTS.md` "Verdict"; `answerable.py` / `analysis_answerable.md` were added with it.

@@ -92,6 +92,12 @@ loss = next_token_loss
 
 Map sentence character offsets to token boundaries with the exact training tokenizer and save that tokenizer/version in the training manifest.
 
+## Independent probe evaluation
+
+Training can use every sentence boundary, but the primary probe reads **one vector per complete story**: the final-layer vector at the last sentence boundary. Each frozen model gets fresh linear probes trained only on `probe_train` families. The fixed questions identify the first or second mentioned object; the probe sees only the vector, never the story, entity table, question text, or the training decoder. Validation selects regularization; `test_combined` is held out for the final paired comparison.
+
+The primary slice asks for an object's final room when its **last change of room** was implicit (its holder moved). This includes stories with later sentences that leave the object's room unchanged. See [RUNBOOK.md](RUNBOOK.md) for the full protocol.
+
 ## Checks
 
 ```bash

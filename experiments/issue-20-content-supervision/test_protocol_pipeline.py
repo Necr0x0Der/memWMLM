@@ -44,37 +44,58 @@ class ProtocolTests(unittest.TestCase):
         self.assertGreater(float(event["context"].detach()), 0)
         self.assertIsNotNone(decoder.input_proj.weight.grad)
         targets = targets_for_record(records[0])
-        self.assertTrue(any(row["field"] == "object_room" and row["provenance"] == "implicit_update"
-                            for row in targets))
+        self.assertTrue(all(row["step"] == len(records[0]["steps"]) - 1 for row in targets))
         self.assertTrue(any(row["field"] == "previous_distinct_room" for row in targets))
+        self.assertTrue(all("question" in row for row in targets))
 
-    def test_linear_probe_accepts_query_and_selects_implicit_slice(self):
+    def test_linear_probe_uses_only_hidden_vector(self):
         torch.manual_seed(0)
         vectors = torch.randn(24, 8)
-        queries = torch.arange(24) % 4
-        features = torch.cat((vectors, torch.nn.functional.one_hot(queries, 10).float()), dim=-1)
         labels = (vectors[:, 0] > 0).long()
         rows = [{"provenance": "implicit_update" if i % 2 else "carried_forward"}
                 for i in range(len(labels))]
-        model = fit(features, labels, 0.01, 0, 2, "cpu")
-        scores, predictions = evaluate(model, features, labels, rows, "cpu")
+        model = fit(vectors, labels, 0.01, 0, 2, "cpu")
+        scores, predictions = evaluate(model, vectors, labels, rows, "cpu")
+        self.assertEqual(model.in_features, 8)
         self.assertEqual(len(predictions), len(rows))
         self.assertEqual(scores["implicit_count"], 12)
         self.assertTrue(0 <= scores["accuracy"] <= 1)
+
+    def test_final_implicit_slice_survives_later_sentences(self):
+        found = False
+        for family_index in range(20):
+            for record in generator.family_records(0, "probe_train", family_index, 5, 15, 1, 1):
+                final = targets_for_record(record)
+                last_step = record["steps"][-1]
+                for row in final:
+                    if row["field"] != "object_room" or row["provenance"] != "implicit_update":
+                        continue
+                    slot = next(slot for slot in last_step["entity_slots"]
+                                if slot["identity_ref"] == row["entity_ref"])
+                    if slot["fields"]["room"]["provenance"] != "implicit_update":
+                        found = True
+                        break
+                if found:
+                    break
+            if found:
+                break
+        self.assertTrue(found, "Expected a final state whose implicit move preceded the last sentence")
 
     def test_probe_cli_and_paired_bootstrap(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             paths = {}
             for split in ("probe_train", "validation", "test_combined"):
-                rows = [{"field": "object_room", "entity_ref": 0, "target": index % 2,
+                rows = [{"field": "object_room", "entity_ref": index % 2,
+                         "question": f"object_{index % 2}_room", "target": index % 2,
                          "provenance": "implicit_update", "family_id": f"{split}-{index}",
-                         "story_id": f"{split}-{index}-story", "step": 0,
+                         "story_id": f"{split}-{index}-story", "step": 0, "last_step": 0,
                          "room_mentions": [index % 2]}
                         for index in range(8)]
                 path = root / f"{split}.pt"
                 torch.save({"features": torch.randn(8, 8), "rows": rows,
-                            "provenance": {"split": split, "variant": "base",
+                            "provenance": {"split": split, "pooling": "final_layer_last_sentence_token",
+                                           "variant": "base",
                                            "checkpoint_sha256": None}}, path)
                 paths[split] = path
             output = root / "probe"
@@ -85,7 +106,12 @@ class ProtocolTests(unittest.TestCase):
                             "--output-dir", str(output), "--epochs", "1"],
                            check=True, capture_output=True)
             self.assertEqual(len((output / "predictions.jsonl").read_text().splitlines()), 8)
-            self.assertIn("test", json.loads((output / "report.json").read_text()))
+            report = json.loads((output / "report.json").read_text())
+            self.assertIn("test", report)
+            self.assertEqual(report["questions"], ["object_0_room", "object_1_room"])
+            saved = torch.load(output / "probe.pt", map_location="cpu", weights_only=False)
+            self.assertEqual(saved["input_size"], 8)
+            self.assertEqual(set(saved["state_dicts"]), set(report["questions"]))
             differences = family_differences(output / "predictions.jsonl", output / "predictions.jsonl")
             self.assertEqual(len(differences), 8)
             self.assertTrue(all(value == 0 for value in differences.values()))

@@ -1,6 +1,6 @@
 # Issue #20: reproducible Direction C runbook
 
-This runbook implements [issue #20](https://github.com/Necr0x0Der/memWMLM/issues/20). It is a protocol, not a result. The primary comparison is Aux minus LoRA-only on fresh linear probes of implicit object-room updates in `test_combined`. The co-trained decoder is discarded for this evaluation.
+This runbook implements [issue #20](https://github.com/Necr0x0Der/memWMLM/issues/20). It is a protocol, not a result. The primary comparison is Aux minus LoRA-only on fresh linear probes of final object-room states whose last location change was implicit, in `test_combined`. The co-trained decoder is discarded for this evaluation.
 
 ## 0. Machine and frozen choices
 
@@ -39,7 +39,7 @@ Each JSONL record has `text` for Qwen; all `entities`, `steps`, slots and debug 
 
 ## 2. Base-state pilot before adapter training
 
-Extract frozen base features from `probe_train` and **all 500 validation families**. The extractor reads no questions and saves no co-trained decoder state:
+Extract frozen base features from `probe_train` and **all 500 validation families**. Each story contributes its final sentence-boundary vector, with no question appended. The extractor saves no co-trained decoder state:
 
 ```bash
 .venv/bin/python experiments/issue-20-content-supervision/extract_probe_features.py \
@@ -98,9 +98,11 @@ for seed in 0 1 2; do
 done
 ```
 
-The probe has one linear readout of the sentence-end hidden vector per first-mention entity reference. The entity query selects a readout; it does not contain the source story or answer. Each frozen model gets a fresh probe with the same architecture, weight-decay grid `(0, .01, .1)`, 25 epochs and probe seed. Validation selects weight decay using implicit-update accuracy (then NLL). `previous_distinct_room` and `previous_distinct_holder` are excluded from auxiliary supervision and can be evaluated by repeating `fit_probe.py --field ...` using the same feature files. The holder task uses a separate `nobody` class. These targets are still indirectly inferable from supervised current states.
+This adapts PR #14's independent-probe comparison; it does not reproduce PR #14's exact feature or question protocol. PR #14 used one situation-level feature vector per episode and separate fixed-question classifiers, selecting pooling, layer and regularization on validation. Here the feature is the final-layer hidden vector at the **last sentence boundary of the complete story**. The fixed questions include `object_0_room` and `object_1_room`, meaning the room of the first or second object mentioned in that story. A separate linear classifier is fitted for each question. **Its only input is the hidden vector**: the entity reference, story, question text and answer are never concatenated to it. Entity references remain in feature metadata for labeling and paired auditing. The primary implicit slice contains objects whose most recent change of room was caused by their holder moving. It includes a later unchanged period; it does not require the last sentence itself to describe that move.
 
-After the protocol is frozen, extract final test features and run `fit_probe.py` with `--test-features ...`; this refits the same candidates deterministically and writes `predictions.jsonl`. Repeat for `test_names`, `test_compositions`, and `test_combined_long` as secondary slices. Run null, shuffled-feature and lexical/last-sentence controls with `--control null`, `--control shuffled`, or `--control lexical` in separate fresh output directories. `lexical` selects the last room named in the current sentence and falls back to the probe-train majority class. The null control keeps the entity query but zeroes hidden features; shuffled control permutes hidden features within each split.
+Each frozen model gets a fresh probe with the same architecture, weight-decay grid `(0, .01, .1)`, 25 epochs and probe seed. For each fixed question, feature means and standard deviations are fitted on `probe_train` only and reused unchanged on validation/test. Validation selects weight decay using implicit-update accuracy (then NLL). `previous_distinct_room` and `previous_distinct_holder` are excluded from auxiliary supervision and can be evaluated by repeating `fit_probe.py --field ...` using the same feature files. The holder task uses a separate `nobody` class. These targets are still indirectly inferable from supervised current states.
+
+After the protocol is frozen, extract final test features and run `fit_probe.py` with `--test-features ...`; this refits the same candidates deterministically and writes `predictions.jsonl`. Repeat for `test_names`, `test_compositions`, and `test_combined_long` as secondary slices. Run null, shuffled-feature and last-sentence lexical controls with `--control null`, `--control shuffled`, or `--control lexical` in separate fresh output directories. `lexical` selects the last room named in the final sentence and falls back to the probe-train majority class for that fixed question. The null control zeroes hidden features; shuffled control permutes them within each split. Feature files produced before this final-vector protocol must be extracted again.
 
 Primary test example for one seed/variant:
 
@@ -130,7 +132,7 @@ Repeat for all six checkpoints, then calculate the paired family bootstrap:
   --output runs/issue-20/primary-comparison.json
 ```
 
-The script averages targets within stories and stories within families, then draws 10,000 paired family bootstrap samples. It reports each seed difference, mean, seed spread, interval and the prospective probe threshold (+3 percentage points; interval above zero; at least two improving seeds).
+The script averages final implicit-update targets within stories and stories within families, then draws 10,000 paired family bootstrap samples. It reports each seed difference, mean, seed spread, interval and the prospective probe threshold (+3 percentage points; interval above zero; at least two improving seeds).
 
 ## 5. General-text NLL gate
 
@@ -160,4 +162,4 @@ Repeat for all seeds and LoRA-only, plus base without `--checkpoint`. Require th
 
 Save the exact dataset and script hashes, model/tokenizer revision, versions, seeds, all six configs/checkpoints, probe validation trials, per-story predictions, bootstrap settings, NLL corpus hash, peak VRAM/time, and example errors. Record results in issue #20 and an append-only `docs/decisions.md` entry. A positive probe result establishes accessibility under this readout; it does not prove causal use or persistent semantic memory.
 
-The current linear probe uses fixed first-mention reference positions, with at most ten entities, and the synthetic world has two people and two objects. The held-out composition test reserves one causal pattern, so it is narrower than arbitrary event recombination. PR #14's spatial data is an optional secondary transfer check with fresh probes and its original splits; no spatial examples are used in adapter training here.
+The current fixed questions refer to first and second objects or people by mention order; the synthetic world has two people and two objects. This probe does not test whether a system can parse a natural-language question and locate the named entity. The held-out composition test reserves one causal pattern, so it is narrower than arbitrary event recombination. PR #14's spatial data is an optional secondary transfer check with fresh probes and its original splits; no spatial examples are used in adapter training here.

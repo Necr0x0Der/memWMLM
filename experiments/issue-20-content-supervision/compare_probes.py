@@ -16,7 +16,9 @@ def load_predictions(path: Path):
         row = json.loads(line)
         if row["field"] != "object_room" or row["provenance"] != "implicit_update":
             continue
-        key = (row["family_id"], row["story_id"], row["step"], row["entity_ref"])
+        if row["step"] != row.get("last_step"):
+            raise ValueError(f"Primary comparison needs final-story predictions: {path}")
+        key = (row["family_id"], row["story_id"], row["step"], row["question"])
         if key in result:
             raise ValueError(f"Duplicate prediction: {key}")
         result[key] = row

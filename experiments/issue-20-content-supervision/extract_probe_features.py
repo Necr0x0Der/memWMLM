@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Extract question-free sentence-end states for fresh independent probes."""
+"""Extract question-free final-story states for fresh independent probes."""
 from __future__ import annotations
 
 import argparse
@@ -28,11 +28,20 @@ def sha256(path: Path) -> str:
 def targets_for_record(record: dict) -> list[dict]:
     """Produce probe queries; previous distinct room is never an auxiliary target."""
     rows = []
+    roles = {}
+    kind_counts = {"person": 0, "object": 0}
+    for entity in record["entities"]:
+        kind = entity["kind"]
+        if kind in kind_counts:
+            roles[entity["ref"]] = f"{kind}_{kind_counts[kind]}"
+            kind_counts[kind] += 1
     previous_room: dict[int, int] = {}
     last_distinct: dict[int, int] = {}
     previous_holder: dict[int, int] = {}
     last_distinct_holder: dict[int, int] = {}
+    last_room_change: dict[int, str] = {}
     for step_index, step in enumerate(record["steps"]):
+        is_final = step_index == len(record["steps"]) - 1
         room_mentions = [entity["ref"] for entity in record["entities"] if entity["kind"] == "room"
                          and any(step["char_start"] <= mention["char_start"] < step["char_end"]
                                  for mention in entity["mentions"])]
@@ -42,25 +51,34 @@ def targets_for_record(record: dict) -> list[dict]:
             if room["status"] != "value":
                 continue
             current = room["value_ref"]
+            if identity not in previous_room or previous_room[identity] != current:
+                last_room_change[identity] = room["provenance"]
             common = {"family_id": record["family_id"], "story_id": record["story_id"],
-                      "step": step_index, "entity_ref": identity, "sentence": step["sentence"],
-                      "provenance": room["provenance"], "room_mentions": room_mentions}
-            rows.append({**common, "field": f"{slot['kind']}_room", "target": current})
+                      "step": step_index, "last_step": len(record["steps"]) - 1,
+                      "entity_ref": identity, "sentence": step["sentence"],
+                      "provenance": last_room_change[identity],
+                      "room_mentions": room_mentions}
+            role = roles[identity]
+            if is_final:
+                rows.append({**common, "field": f"{slot['kind']}_room",
+                             "question": f"{role}_room", "target": current})
             if slot["kind"] == "object":
                 if identity in previous_room and previous_room[identity] != current:
                     last_distinct[identity] = previous_room[identity]
-                if identity in last_distinct:
+                if is_final and identity in last_distinct:
                     rows.append({**common, "field": "previous_distinct_room",
+                                 "question": f"{role}_previous_distinct_room",
                                  "target": last_distinct[identity]})
-                previous_room[identity] = current
                 holder = slot["fields"]["holder"]
                 current_holder = holder["value_ref"] if holder["status"] == "value" else 10
                 if identity in previous_holder and previous_holder[identity] != current_holder:
                     last_distinct_holder[identity] = previous_holder[identity]
-                if identity in last_distinct_holder:
+                if is_final and identity in last_distinct_holder:
                     rows.append({**common, "field": "previous_distinct_holder",
+                                 "question": f"{role}_previous_distinct_holder",
                                  "target": last_distinct_holder[identity]})
                 previous_holder[identity] = current_holder
+            previous_room[identity] = current
     return rows
 
 
@@ -144,7 +162,7 @@ def main() -> None:
                               "dataset_sha256": data_hash, "manifest_sha256": sha256(manifest_path),
                               "checkpoint_sha256": checkpoint_hash, "model": source,
                               "checkpoint_seed": checkpoint_seed,
-                              "revision": args.revision, "pooling": "sentence_end_final_layer",
+                              "revision": args.revision, "pooling": "final_layer_last_sentence_token",
                               "tokenizer_class": type(tokenizer).__name__}}
     torch.save(payload, args.output)
     print(json.dumps({"output": str(args.output), "samples": len(rows),

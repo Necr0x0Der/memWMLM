@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fit a fresh linear query-conditioned probe on disjoint families."""
+"""Fit separate fixed-question linear probes on disjoint story families."""
 from __future__ import annotations
 
 import argparse
@@ -12,24 +12,10 @@ from torch import nn
 from torch.nn import functional as F
 
 
-class EntityLinearProbe(nn.Module):
-    """One independent linear readout per first-mention entity reference."""
-
-    def __init__(self, hidden_size: int, classes: int, max_refs: int = 10):
-        super().__init__()
-        self.classes = classes
-        self.max_refs = max_refs
-        self.readout = nn.Linear(hidden_size, max_refs * classes)
-
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
-        hidden = features[:, :-self.max_refs]
-        refs = features[:, -self.max_refs:].argmax(dim=-1)
-        logits = self.readout(hidden).reshape(-1, self.max_refs, self.classes)
-        return logits[torch.arange(len(refs), device=refs.device), refs]
-
-
 def load(path: Path, field: str, control: str, seed: int):
     payload = torch.load(path, map_location="cpu", weights_only=False)
+    if payload["provenance"].get("pooling") != "final_layer_last_sentence_token":
+        raise ValueError(f"Features do not use the final story vector: {path}")
     selected = [index for index, row in enumerate(payload["rows"]) if row["field"] == field]
     if not selected:
         raise ValueError(f"No {field} targets in {path}")
@@ -40,13 +26,15 @@ def load(path: Path, field: str, control: str, seed: int):
     elif control == "shuffled":
         permutation = torch.randperm(len(vectors), generator=torch.Generator().manual_seed(seed))
         vectors = vectors[permutation]
-    refs = torch.tensor([row["entity_ref"] for row in rows], dtype=torch.long)
     labels = torch.tensor([row["target"] for row in rows], dtype=torch.long)
     classes = 11 if field == "previous_distinct_holder" else 10
-    if int(refs.max()) >= 10 or int(labels.max()) >= classes:
-        raise ValueError("Reference exceeds the probe class contract")
-    features = torch.cat((vectors, F.one_hot(refs, 10).float()), dim=-1)
-    return features, labels, rows, payload["provenance"]
+    if int(labels.max()) >= classes or int(labels.min()) < 0:
+        raise ValueError("Label exceeds the probe class contract")
+    if any("question" not in row for row in rows):
+        raise ValueError("Features lack fixed-question labels; rerun extraction")
+    if any(row["step"] != row["last_step"] for row in rows):
+        raise ValueError("Features contain a nonfinal target")
+    return vectors, labels, rows, payload["provenance"]
 
 
 def evaluate(model, features, labels, rows, device):
@@ -63,7 +51,7 @@ def evaluate(model, features, labels, rows, device):
 
 def fit(features, labels, l2, seed, epochs, device, classes=10):
     torch.manual_seed(seed)
-    model = EntityLinearProbe(features.shape[-1] - 10, classes).to(device)
+    model = nn.Linear(features.shape[-1], classes).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=l2)
     rng = torch.Generator().manual_seed(seed + 50000)
     model.train()
@@ -76,6 +64,46 @@ def fit(features, labels, l2, seed, epochs, device, classes=10):
             optimizer.step()
     model.eval()
     return model
+
+
+def question_indices(rows: list[dict], question: str) -> list[int]:
+    return [index for index, row in enumerate(rows) if row["question"] == question]
+
+
+def same_model_features(left: dict, right: dict) -> bool:
+    keys = ("variant", "checkpoint_sha256", "manifest_sha256", "model", "revision", "pooling")
+    return all(left.get(key) == right.get(key) for key in keys)
+
+
+def score_predictions(predictions, labels, rows, nll=None):
+    implicit = [i for i, row in enumerate(rows) if row["provenance"] == "implicit_update"]
+    return {"accuracy": sum(p == int(y) for p, y in zip(predictions, labels)) / len(rows),
+            "implicit_accuracy": (sum(predictions[i] == int(labels[i]) for i in implicit) / len(implicit)
+                                  if implicit else None),
+            "implicit_count": len(implicit), "nll": nll}
+
+
+def evaluate_bank(models, scalers, features, labels, rows, device):
+    predictions = [None] * len(rows)
+    weighted_nll = 0.0
+    per_question = {}
+    for question, model in models.items():
+        indices = question_indices(rows, question)
+        if not indices:
+            raise ValueError(f"Missing question {question} in evaluation split")
+        mean, scale = scalers[question]
+        normalized = (features[indices] - mean) / scale
+        scores, answers = evaluate(model, normalized, labels[indices],
+                                   [rows[i] for i in indices], device)
+        per_question[question] = scores
+        weighted_nll += scores["nll"] * len(indices)
+        for index, answer in zip(indices, answers):
+            predictions[index] = answer
+    if any(answer is None for answer in predictions):
+        raise ValueError("An evaluation question has no fitted probe")
+    scores = score_predictions(predictions, labels, rows, weighted_nll / len(rows))
+    scores["per_question"] = per_question
+    return scores, predictions
 
 
 def main():
@@ -100,60 +128,81 @@ def main():
         parser.error("Expected probe_train and validation feature splits")
     if {r["family_id"] for r in train_rows} & {r["family_id"] for r in val_rows}:
         parser.error("Probe training and validation families overlap")
-    if train_prov["variant"] != val_prov["variant"] or train_prov["checkpoint_sha256"] != val_prov["checkpoint_sha256"]:
-        parser.error("Feature checkpoint mismatch")
+    if not same_model_features(train_prov, val_prov) or train_x.shape[1] != val_x.shape[1]:
+        parser.error("Feature model, dataset or width mismatch")
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    trials = []
+    questions = sorted({row["question"] for row in train_rows})
+    if {row["question"] for row in val_rows} != set(questions):
+        parser.error("Fixed-question sets differ between probe training and validation")
+    trials = {}
+    selected_l2 = {}
+    models = {}
+    scalers = {}
     if args.control == "lexical":
-        majority = Counter(train_y.tolist()).most_common(1)[0][0]
-        predict = lambda rows: [row["room_mentions"][-1] if row["room_mentions"] else majority for row in rows]
+        if args.field not in ("person_room", "object_room"):
+            parser.error("Lexical room baseline only applies to current-room questions")
+        majority = {question: Counter(train_y[question_indices(train_rows, question)].tolist()).most_common(1)[0][0]
+                    for question in questions}
+        def predict(rows):
+            return [row["room_mentions"][-1] if row["room_mentions"] else majority[row["question"]]
+                    for row in rows]
         val_pred = predict(val_rows)
-        val_scores = {"accuracy": sum(p == y for p, y in zip(val_pred, val_y.tolist())) / len(val_y),
-                      "implicit_accuracy": None, "implicit_count": 0, "nll": None}
-        implicit = [i for i, row in enumerate(val_rows) if row["provenance"] == "implicit_update"]
-        val_scores["implicit_count"] = len(implicit)
-        val_scores["implicit_accuracy"] = (sum(val_pred[i] == int(val_y[i]) for i in implicit) / len(implicit)
-                                            if implicit else None)
-        model = None
-        selected_l2 = None
+        val_scores = score_predictions(val_pred, val_y, val_rows)
     else:
-        best = None
-        for l2 in (0.0, 0.01, 0.1):
-            candidate = fit(train_x, train_y, l2, args.seed, args.epochs, device,
-                            11 if args.field == "previous_distinct_holder" else 10)
-            scores, preds = evaluate(candidate, val_x, val_y, val_rows, device)
-            trials.append({"l2": l2, **scores})
-            metric = scores["implicit_accuracy"] if scores["implicit_accuracy"] is not None else scores["accuracy"]
-            key = (metric, -scores["nll"], l2)
-            if best is None or key > best[0]:
-                best = (key, l2, candidate, scores, preds)
-        _, selected_l2, model, val_scores, val_pred = best
+        for question in questions:
+            train_indices = question_indices(train_rows, question)
+            val_indices = question_indices(val_rows, question)
+            mean = train_x[train_indices].mean(dim=0)
+            scale = train_x[train_indices].std(dim=0, unbiased=False).clamp_min(1e-6)
+            scalers[question] = (mean, scale)
+            normalized_train = (train_x[train_indices] - mean) / scale
+            normalized_val = (val_x[val_indices] - mean) / scale
+            best = None
+            trials[question] = []
+            for l2 in (0.0, 0.01, 0.1):
+                candidate = fit(normalized_train, train_y[train_indices], l2,
+                                args.seed, args.epochs, device,
+                                11 if args.field == "previous_distinct_holder" else 10)
+                scores, _ = evaluate(candidate, normalized_val, val_y[val_indices],
+                                     [val_rows[i] for i in val_indices], device)
+                trials[question].append({"l2": l2, **scores})
+                metric = scores["implicit_accuracy"] if scores["implicit_accuracy"] is not None else scores["accuracy"]
+                key = (metric, -scores["nll"], l2)
+                if best is None or key > best[0]:
+                    best = (key, l2, candidate)
+            _, selected_l2[question], models[question] = best
+        val_scores, val_pred = evaluate_bank(models, scalers, val_x, val_y, val_rows, device)
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
-    report = {"field": args.field, "control": args.control, "seed": args.seed, "epochs": args.epochs,
-              "selected_l2": selected_l2, "validation": val_scores, "trials": trials,
+    report = {"field": args.field, "control": args.control,
+              "seed": args.seed, "epochs": args.epochs,
+              "questions": questions, "selected_l2": selected_l2, "validation": val_scores, "trials": trials,
               "train_provenance": train_prov, "validation_provenance": val_prov,
-              "selection_metric": "implicit_accuracy_if_available_else_accuracy"}
-    if model is not None:
-        torch.save({"state_dict": model.cpu().state_dict(), "input_size": train_x.shape[1],
-                    "architecture": "independent_linear_readout_per_entity_ref",
+              "selection_metric": "implicit_accuracy_if_available_else_accuracy",
+              "normalization": "per_question_train_only_mean_std"}
+    if models:
+        torch.save({"state_dicts": {question: model.cpu().state_dict() for question, model in models.items()},
+                    "scalers": {question: {"mean": mean, "scale": scale}
+                                for question, (mean, scale) in scalers.items()},
+                    "input_size": train_x.shape[1],
+                    "architecture": "one_linear_probe_per_fixed_question_no_query_input",
                     "report": report}, args.output_dir / "probe.pt")
     if args.test_features:
         test_x, test_y, test_rows, test_prov = load(args.test_features, args.field, args.control, args.seed + 2)
-        if test_prov["variant"] != train_prov["variant"] or test_prov["checkpoint_sha256"] != train_prov["checkpoint_sha256"]:
-            parser.error("Test feature checkpoint mismatch")
+        if not same_model_features(train_prov, test_prov) or train_x.shape[1] != test_x.shape[1]:
+            parser.error("Test feature model, dataset or width mismatch")
         if {r["family_id"] for r in test_rows} & ({r["family_id"] for r in val_rows} | {r["family_id"] for r in train_rows}):
             parser.error("Test families overlap training or validation")
-        if model is None:
+        if {row["question"] for row in test_rows} != set(questions):
+            parser.error("Fixed-question sets differ in test features")
+        if not models:
             test_pred = predict(test_rows)
-            implicit = [i for i, row in enumerate(test_rows) if row["provenance"] == "implicit_update"]
-            test_scores = {"accuracy": sum(p == y for p, y in zip(test_pred, test_y.tolist())) / len(test_y),
-                           "implicit_accuracy": (sum(test_pred[i] == int(test_y[i]) for i in implicit) / len(implicit)
-                                                 if implicit else None), "implicit_count": len(implicit)}
+            test_scores = score_predictions(test_pred, test_y, test_rows)
         else:
-            model.to(device)
-            test_scores, test_pred = evaluate(model, test_x, test_y, test_rows, device)
+            for model in models.values():
+                model.to(device)
+            test_scores, test_pred = evaluate_bank(models, scalers, test_x, test_y, test_rows, device)
         report["test"] = test_scores
         report["test_provenance"] = test_prov
         with (args.output_dir / "predictions.jsonl").open("w") as handle:

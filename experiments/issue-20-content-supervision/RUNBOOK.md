@@ -94,6 +94,10 @@ For each pair and layer, the evaluator runs A→B and B→A. It captures a hidde
 vector after the chosen transformer block at the last story token and inserts
 it at the same point while processing the target story and question. A patch
 after the last block would not reach the question.
+The story, question suffix and each candidate answer are tokenized separately
+and their token IDs concatenated. This keeps the story token sequence identical
+in the capture and scoring passes even when the tokenizer would otherwise
+merge punctuation at the story/question boundary.
 
 ## 3. Train matched variants
 

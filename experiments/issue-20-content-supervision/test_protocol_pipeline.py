@@ -16,7 +16,7 @@ from content_decoder import ContentDecoder, entity_slot_loss, event_fields_loss
 from check_nll import compare as compare_nll
 from compare_state_swaps import compare, paired_bootstrap
 from evaluate_state_swap import (answer_ids, capture_states, default_layers, make_pairs,
-                                 prompt_for, score_margin)
+                                 encoded_with_boundary, prompt_for, score_margin)
 from state_layers import primary_layer
 from train import select_aux_hidden
 
@@ -33,6 +33,29 @@ class CharTokenizer:
         result = {"input_ids": [ord(char) for char in text]}
         if return_offsets_mapping:
             result["offset_mapping"] = [(i, i + 1) for i in range(len(text))]
+        return SimpleNamespace(**result) if not return_offsets_mapping else result
+
+
+class BoundaryMergingTokenizer(CharTokenizer):
+    """A tokenizer that merges the story's final period with the next newline."""
+
+    def __call__(self, text, add_special_tokens=True, return_offsets_mapping=False,
+                 truncation=False):
+        ids = []
+        offsets = []
+        index = 0
+        while index < len(text):
+            if text.startswith(".\n", index):
+                ids.append(127)
+                offsets.append((index, index + 2))
+                index += 2
+            else:
+                ids.append(ord(text[index]))
+                offsets.append((index, index + 1))
+                index += 1
+        result = {"input_ids": ids}
+        if return_offsets_mapping:
+            result["offset_mapping"] = offsets
         return SimpleNamespace(**result) if not return_offsets_mapping else result
 
 
@@ -104,8 +127,27 @@ class ProtocolTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             select_aux_hidden(hidden_states, 35)
         prompt = prompt_for(story, "key")
-        ids, positions = answer_ids(tokenizer, prompt, "A")
+        ids, positions, position = answer_ids(tokenizer, prompt, "A", len(story))
         self.assertEqual(ids[positions[0]], ord("A"))
+        self.assertEqual(position, 1)
+
+    def test_story_question_boundary_merge_does_not_break_patch(self):
+        model = TinyCausalModel()
+        tokenizer = BoundaryMergingTokenizer()
+        story = "B."
+        prompt = prompt_for(story, "key")
+        with self.assertRaisesRegex(ValueError, "No token ends"):
+            encoded_with_boundary(tokenizer, prompt + "A", len(story))
+        donor = capture_states(model, [ord("A"), ord(".")], 1, [0], "cpu")
+        own = capture_states(model, [ord("B"), ord(".")], 1, [0], "cpu")
+        clean = score_margin(model, tokenizer, story, "key", "A", "B", len(story),
+                             None, None, "cpu")
+        self_patch = score_margin(model, tokenizer, story, "key", "A", "B", len(story),
+                                  0, own[0], "cpu")
+        swap = score_margin(model, tokenizer, story, "key", "A", "B", len(story),
+                            0, donor[0], "cpu")
+        self.assertAlmostEqual(clean, self_patch, places=5)
+        self.assertGreater(swap, clean)
 
     def test_paired_comparison(self):
         with tempfile.TemporaryDirectory() as temporary:

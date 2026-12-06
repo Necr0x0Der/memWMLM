@@ -67,21 +67,29 @@ def prompt_for(story: str, object_name: str) -> str:
 
 
 def encoded_with_boundary(tokenizer, text: str, boundary: int) -> tuple[list[int], int]:
+    """Encode a story alone and return its last real token as the patch position."""
     encoded = tokenizer(text, add_special_tokens=True, return_offsets_mapping=True,
                         truncation=False)
     offsets = encoded["offset_mapping"]
     matches = [i for i, (start, end) in enumerate(offsets) if start < end and end == boundary]
     if not matches:
         raise ValueError(f"No token ends at character boundary {boundary}")
-    return encoded["input_ids"], matches[-1]
+    position = matches[-1]
+    # A tokenizer may append a special token; it is not part of the story text.
+    return encoded["input_ids"][:position + 1], position
 
 
-def answer_ids(tokenizer, prompt: str, answer: str) -> tuple[list[int], list[int]]:
-    prompt_ids = tokenizer(prompt, add_special_tokens=True).input_ids
-    full_ids = tokenizer(prompt + answer, add_special_tokens=True).input_ids
-    if full_ids[:len(prompt_ids)] != prompt_ids or len(full_ids) == len(prompt_ids):
-        raise ValueError("Answer boundary changes prompt tokenization; revise prompt template")
-    return full_ids, list(range(len(prompt_ids), len(full_ids)))
+def answer_ids(tokenizer, prompt: str, answer: str,
+               boundary: int) -> tuple[list[int], list[int], int]:
+    """Concatenate tokenized story, question and answer without boundary retokenization."""
+    story_ids, position = encoded_with_boundary(tokenizer, prompt[:boundary], boundary)
+    question_ids = tokenizer(prompt[boundary:], add_special_tokens=False).input_ids
+    candidate_ids = tokenizer(answer, add_special_tokens=False).input_ids
+    if not question_ids or not candidate_ids:
+        raise ValueError("Question and answer must each contain tokens")
+    answer_start = len(story_ids) + len(question_ids)
+    return (story_ids + question_ids + candidate_ids,
+            list(range(answer_start, answer_start + len(candidate_ids))), position)
 
 
 def capture_states(model, ids: list[int], position: int, layers: list[int], device: str):
@@ -105,13 +113,7 @@ def capture_states(model, ids: list[int], position: int, layers: list[int], devi
 
 def score_answer(model, tokenizer, prompt: str, answer: str, boundary: int,
                  layer: int | None, vector: torch.Tensor | None, device: str) -> float:
-    ids, answer_positions = answer_ids(tokenizer, prompt, answer)
-    encoded_ids, position = encoded_with_boundary(tokenizer, prompt + answer, boundary)
-    if encoded_ids != ids or position >= answer_positions[0]:
-        raise ValueError("Story boundary or answer tokenization is inconsistent")
-    story_ids, story_position = encoded_with_boundary(tokenizer, prompt[:boundary], boundary)
-    if story_position != position or story_ids[:story_position + 1] != ids[:position + 1]:
-        raise ValueError("Question changes story-prefix tokenization; source state is not aligned")
+    ids, answer_positions, position = answer_ids(tokenizer, prompt, answer, boundary)
     handle = None
     if layer is not None:
         if vector is None:
@@ -199,8 +201,19 @@ def main() -> None:
     args = parser.parse_args()
     if (args.variant == "base") != (args.checkpoint is None):
         parser.error("Base needs no checkpoint; adapted variants require one")
+    summary_path = args.output.with_suffix(".summary.json")
     if args.output.exists():
-        parser.error("Output already exists")
+        # Older versions opened the final path before the first score and could
+        # leave an empty file after a tokenizer-boundary error.
+        if args.output.stat().st_size == 0 and not summary_path.exists():
+            args.output.unlink()
+        else:
+            parser.error("Output already exists")
+    if summary_path.exists():
+        parser.error("Summary already exists")
+    temporary_output = args.output.with_name(args.output.name + ".partial")
+    if temporary_output.exists():
+        parser.error(f"Incomplete temporary output exists: {temporary_output}")
     if args.max_families is not None and args.max_families < 1:
         parser.error("--max-families must be positive")
     if args.device == "cuda" and not torch.cuda.is_available():
@@ -221,7 +234,7 @@ def main() -> None:
     primary = primary_layer(len(model.model.layers))
     args.output.parent.mkdir(parents=True, exist_ok=True)
     rows = []
-    with args.output.open("w", encoding="utf-8") as out:
+    with temporary_output.open("w", encoding="utf-8") as out:
         for pair in pairs:
             members = (("a_to_b", pair["a"], pair["b"], pair["a_room"], pair["b_room"]),
                        ("b_to_a", pair["b"], pair["a"], pair["b_room"], pair["a_room"]))
@@ -275,7 +288,10 @@ def main() -> None:
                       / sum(r["layer"] == layer and r["direction"] == direction for r in rows),
                   } for direction in ("a_to_b", "b_to_a")},
               } for layer in layers}}
-    args.output.with_suffix(".summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    temporary_summary = summary_path.with_name(summary_path.name + ".partial")
+    temporary_summary.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    temporary_output.replace(args.output)
+    temporary_summary.replace(summary_path)
     print(json.dumps(report))
 
 

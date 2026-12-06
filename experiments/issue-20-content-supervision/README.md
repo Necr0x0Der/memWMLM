@@ -1,9 +1,9 @@
 # Generated stories and slot targets for issue #20
 
 Dataset generator for [Direction C: content supervision](https://github.com/Necr0x0Der/memWMLM/issues/20).
-It produces ordinary English stories for Qwen plus structured state/event targets for a training-only decoder. The `entities`, `steps`, and debug fields are labels and metadata; **only `text` is model input**.
+It produces ordinary English stories for Qwen plus structured state/event targets for a training-only decoder. The `entities`, `steps`, and debug fields are labels and metadata; training feeds only `text` to Qwen. Evaluation appends a generated question.
 
-For training, fresh independent probes, controls and NLL evaluation, follow [RUNBOOK.md](RUNBOOK.md). Regenerate data made with earlier versions of this script; training checks the generator hash.
+For the causal state-swap evaluation, matched training and NLL check, follow [RUNBOOK.md](RUNBOOK.md). Existing data can be reused if its generator and split hashes match the manifest.
 
 ## Generate
 
@@ -13,7 +13,7 @@ From the repository root:
 python experiments/issue-20-content-supervision/generate_dataset.py
 ```
 
-The default creates 5,000 adapter-training families. Every family has two counterfactual contexts, so this gives 10,000 adapter-training stories. It also creates independent probe-training, validation, held-out-name, held-out-composition, combined, and long combined splits.
+The default creates 5,000 adapter-training families. Every family has two counterfactual contexts, so this gives 10,000 adapter-training stories. It also creates a legacy `probe_train` split, validation, held-out-name, held-out-composition, combined, and long combined splits.
 
 For a small inspection dataset:
 
@@ -36,14 +36,14 @@ python experiments/issue-20-content-supervision/generate_dataset.py \
 | Split | Names | Event compositions | Purpose |
 |---|---|---|---|
 | `adapter_train` | train | train | LoRA-only and auxiliary adapter training |
-| `probe_train` | train | train | fresh independent probes only |
+| `probe_train` | train | train | legacy split, unused in the state-swap protocol |
 | `validation` | development | development-reserved | tuning and pre-test checks |
 | `test_names` | final held-out | train | name generalization |
 | `test_compositions` | train | final reserved | composition generalization |
 | `test_combined` | final held-out | final reserved | primary test |
 | `test_combined_long` | final held-out | final reserved | longer-story test |
 
-Development and final vocabularies are disjoint from training. Final reserved compositions do not occur in adapter or probe training. `manifest.json` publishes the pools, composition lists, hashes, sizes, seed, Python version, and generator hash.
+Development and final vocabularies are disjoint from training. Final reserved compositions do not occur in adapter training. `manifest.json` publishes the pools, composition lists, hashes, sizes, seed, Python version, and generator hash.
 
 ## Families
 
@@ -79,7 +79,7 @@ State fields additionally carry provenance such as `explicit_current`, `contextu
 
 ## Decoder contract
 
-At each sentence boundary, gather Qwen's final-layer hidden vector and predict a fixed maximum number of slots. Treat slots as an unordered set and match predictions to targets independently at every boundary, for example with Hungarian matching. `identity_ref` is an output target; neither the reference table nor a gold slot binding is decoder input.
+At each sentence boundary, gather the hidden vector after the preregistered 90%-depth block (block 32 of 36, if the model has 36 blocks) and predict a fixed maximum number of slots. The same block is the primary causal-swap location, so the training and evaluation read the same representation. Treat slots as an unordered set and match predictions to targets independently at every boundary, for example with Hungarian matching. `identity_ref` is an output target; neither the reference table nor a gold slot binding is decoder input.
 
 Suggested loss grouping:
 
@@ -92,11 +92,13 @@ loss = next_token_loss
 
 Map sentence character offsets to token boundaries with the exact training tokenizer and save that tokenizer/version in the training manifest.
 
-## Independent probe evaluation
+## Causal state-swap evaluation
 
-Training can use every sentence boundary, but the primary probe reads **one vector per complete story**: the final-layer vector at the last sentence boundary. Each frozen model gets fresh linear probes trained only on `probe_train` families. The fixed questions identify the first or second mentioned object; the probe sees only the vector, never the story, entity table, question text, or the training decoder. Validation selects regularization; `test_combined` is held out for the final paired comparison.
+The evaluator pairs counterfactual stories with the same last sentence and different final object rooms. It asks the same question about that object after each story and scores the two room names with the model's own answer probabilities. It captures the last story token's hidden vector after blocks at approximately 25%, 50%, 75% and 90% depth, then replaces the corresponding vector in the other story. Both swap directions and a self-state control are recorded.
 
-The primary slice asks for an object's final room when its **last change of room** was implicit (its holder moved). This includes stories with later sentences that leave the object's room unchanged. See [RUNBOOK.md](RUNBOOK.md) for the full protocol.
+Earlier bAbI experiments already established that a trained writer and reader can carry source information through memory cells after the source is removed. This experiment instead tests whether content supervision improves the causal usefulness of one hidden vector. Transfer into the existing memory interface remains a separate comparison.
+
+Run the frozen base model first. Apply exactly the same procedure to LoRA-only and Aux checkpoints; the training decoder is not used to answer. The 90%-depth layer is primary; other depths are secondary. The primary metric is the increase in preference for the donor story's room after the swap, averaged within family. Report clean answer accuracy and self-patch effects separately. A positive result is evidence that the model causally uses this representation; a null result from one-token swaps does not rule out distributed world state. See [RUNBOOK.md](RUNBOOK.md).
 
 ## Checks
 

@@ -1,64 +1,108 @@
-# Issue #20: reproducible Direction C runbook
+# Issue #20: causal state-swap runbook
 
-This runbook implements [issue #20](https://github.com/Necr0x0Der/memWMLM/issues/20). It is a protocol, not a result. The primary comparison is Aux minus LoRA-only on fresh linear probes of final object-room states whose last location change was implicit, in `test_combined`. The co-trained decoder is discarded for this evaluation.
+This is the Direction C protocol, not a result. It asks whether the model uses a
+story-end hidden state to answer a question about the current world. The primary
+comparison is the directional change in the model's own answer likelihood after
+swapping a state from a counterfactual story. No probe or trained decoder is used
+at evaluation time.
 
-## 0. Machine and frozen choices
+The earlier bAbI experiments already removed the source story from the
+application context and answered through trained writer/reader memory cells,
+with null, shuffled and counterfactual-memory controls. This run does not
+repeat that channel check. It isolates a different question: whether content
+supervision makes a *single hidden representation* more causally useful to the
+model. A positive swap effect is not yet evidence that this vector improves
+the existing memory system. That requires a later matched writer/reader
+comparison using base, LoRA-only and Aux source representations.
 
-Run all commands from the repository root. On a new machine, clone the repository, switch to `issue-20-content-supervision`, and record `git rev-parse HEAD`. Use a CUDA GPU with approximately 20 GB free VRAM and BF16 support. As in the [issue #12 runbook](../issue-12-hidden-state-probes/RUNBOOK.md), install `uv` and create the repository-local `.venv`:
+## 0. Freeze the setup
+
+Run the model evaluations and training on the GPU machine, from the repository
+root, with a CUDA GPU and BF16 support. CPU runs here only check data and code;
+they do not produce model results. The default model is Qwen3-4B revision
+`1cfa9a7208912126459214e8b04321603b3df60c`.
 
 ```bash
-curl -LsSf https://astral.sh/uv/0.13.7/install.sh | sh
 uv python install 3.13
 uv sync --extra dev --python 3.13
-.venv/bin/python -c "import torch, transformers; assert torch.cuda.is_available(); assert torch.cuda.is_bf16_supported(); print(torch.__version__, transformers.__version__, torch.cuda.get_device_name(0))"
-```
-
-Start a new shell after installing `uv` if the command is not yet on `PATH`. The pinned Qwen3-4B revision is `1cfa9a7208912126459214e8b04321603b3df60c`. Cache it before running:
-
-```bash
 .venv/bin/hf download Qwen/Qwen3-4B --revision 1cfa9a7208912126459214e8b04321603b3df60c
+.venv/bin/python -c "import torch; assert torch.cuda.is_available() and torch.cuda.is_bf16_supported(); print(torch.cuda.get_device_name(0))"
 ```
 
-If the machine cannot reach Hugging Face, transfer a complete snapshot and supply `--model /absolute/path/to/snapshot` to each model-loading script. Do not mix model revisions between variants. Use the same tokenizer and text for both variants. The model-loading scripts default to local-only loading; `--allow-download` is explicit.
+On an offline machine, transfer the complete snapshot and pass `--model
+/absolute/path/to/snapshot` to every model-loading command. Use the same model,
+tokenizer, prompt, pair selection and four depth fractions (25%, 50%, 75%, 90%)
+for base, LoRA-only and Aux. The evaluator records actual zero-based block
+indices. It leaves a downstream block so question tokens can attend to the
+modified story token.
 
-Before any final test extraction, freeze: dataset manifest and hashes; adapter steps and batch; learning rates and loss weights; probe epochs, seeds and L2 grid; general-text corpus; baseline rules. The defaults below are a runnable starting configuration, not tuned values. Any change after examining final test data is a protocol amendment.
+The 90%-depth block is the **primary layer**: Aux's training decoder reads its
+sentence-end vectors, and the causal evaluation patches that same block. For
+36 decoder blocks, this is block 32 (zero-based index 31). The 25%, 50% and
+75% locations are secondary exploratory layers. Existing Aux checkpoints
+trained from the final-layer vector do not implement this protocol and must
+be retrained. The dataset itself can be reused.
 
-## 1. Generate a fresh dataset
+Before final tests, freeze dataset and script hashes, training steps and seeds,
+answer prompt, layer fractions, comparison rule and general-text NLL corpus.
+Report every preselected layer; never pick the best layer on the final test.
 
-Run from the repository root:
+## 1. Use the existing dataset or generate it
+
+Existing `content-supervision-v2` data can be reused when its manifest hashes
+match the current generator. The evaluator pairs `context_0` and `context_1`
+by family, surface variant and paraphrase. Each pair has the same final sentence
+and different final object rooms. Only story text and a generated question go
+to Qwen; entities and state labels are evaluation metadata.
+
+If data does not yet exist:
 
 ```bash
 .venv/bin/python experiments/issue-20-content-supervision/generate_dataset.py \
   --output-dir datasets/issue-20-v2 --seed 0
-.venv/bin/python -m unittest discover -s experiments/issue-20-content-supervision -p 'test_*.py' -v
+.venv/bin/python -m unittest discover \
+  -s experiments/issue-20-content-supervision -p 'test_*.py' -v
 ```
 
-Do not reuse a dataset generated by an older copy of `generate_dataset.py`: training and extraction check its SHA256 against `manifest.json`. The default has 5,000 adapter families × 2 contexts = 10,000 adapter stories; 1,000 probe families; 500 validation families; separate name, composition, combined and longer combined tests. All variants of a family remain together. The manifest publishes the reserved composition names. `actor_detour_transfer` is validation-only; `parallel_meet_transfer` is test-only; the adapter/probe train set uses `carry_to_recipient`, `recipient_joins_giver`, `round_trip_transfer`, and `contextual_pickup`.
+The `probe_train` split remains in existing manifests for compatibility but is
+unused here. Do not put entity tables, state labels or answers in the model input.
 
-Each JSONL record has `text` for Qwen; all `entities`, `steps`, slots and debug fields are labels only. The decoder sees final-layer sentence-end hidden vectors, not gold identities or story text. Identity and value classes are references in first-mention order, with up to 10 references and 4 state slots. Predicted slots are matched to targets at every sentence boundary by identity and kind score.
+## 2. Run the frozen base model first
 
-## 2. Base-state pilot before adapter training
-
-Extract frozen base features from `probe_train` and **all 500 validation families**. Each story contributes its final sentence-boundary vector, with no question appended. The extractor saves no co-trained decoder state:
+Use validation for a smoke run and inspection. The evaluator asks `Where is the
+{object}?` and scores both room names by mean log probability per answer token.
+The margin is donor-room score minus target-room score. A positive swap effect
+therefore means movement toward the donor answer.
 
 ```bash
-.venv/bin/python experiments/issue-20-content-supervision/extract_probe_features.py \
-  --dataset-dir datasets/issue-20-v2 --split probe_train --variant base \
-  --output runs/issue-20/base-probe-train.pt
-.venv/bin/python experiments/issue-20-content-supervision/extract_probe_features.py \
+.venv/bin/python experiments/issue-20-content-supervision/evaluate_state_swap.py \
   --dataset-dir datasets/issue-20-v2 --split validation --variant base \
-  --output runs/issue-20/base-validation.pt
-.venv/bin/python experiments/issue-20-content-supervision/fit_probe.py \
-  --train-features runs/issue-20/base-probe-train.pt \
-  --validation-features runs/issue-20/base-validation.pt \
-  --field object_room --output-dir runs/issue-20/base-pilot
+  --max-families 10 --output runs/issue-20/base-validation-smoke.jsonl
+.venv/bin/python experiments/issue-20-content-supervision/evaluate_state_swap.py \
+  --dataset-dir datasets/issue-20-v2 --split validation --variant base \
+  --output runs/issue-20/base-validation.jsonl
 ```
 
-Read `validation.implicit_accuracy` in `base-pilot/report.json`. If above 0.90, increase story difficulty **using validation only**, regenerate all splits into a new directory, rerun the pilot, and record the amendment before inspecting test. Chance-level scores should prompt a pipeline audit, not an arbitrary minimum score. At this stage do not extract final test features.
+Each JSONL has a neighboring `.summary.json`. Inspect clean accuracy and the
+mean self-patch effect. If the clean model cannot favor the correct room, the
+swap result is difficult to interpret. Replacing a state with its own state
+should reproduce the clean result within numerical tolerance; a large
+difference indicates an implementation or tokenization problem. Fix the
+procedure using validation only and record the amendment before final tests.
 
-## 3. Matched adapter training
+For each pair and layer, the evaluator runs A→B and B→A. It captures a hidden
+vector after the chosen transformer block at the last story token and inserts
+it at the same point while processing the target story and question. A patch
+after the last block would not reach the question.
 
-Run seeds 0, 1, 2 for both variants. The example uses one story per step for 10,000 steps. Both variants use the same generator dataset, seed-specific initial LoRA weights, data order, batch, optimizer steps and token exposure. The Aux decoder is extra compute. Qwen and LM head remain frozen; rank-8 LoRA is installed on q/v in every attention block. Gradient checkpointing and BF16 weights reduce memory pressure; if VRAM is insufficient, use equal `--batch-size`/`--grad-accum` settings for both variants and record the change before test.
+## 3. Train matched variants
+
+The loss definitions and matched training schedule remain the same; the Aux
+decoder now reads the primary intermediate block. Train seeds 0, 1, 2 for
+LoRA-only (text loss) and Aux (text plus content-state decoder loss). Match model revision,
+story order, steps, batch, exposure, LoRA rank and optimizer settings. Qwen's
+original weights and LM head remain frozen. The Aux decoder is discarded for
+causal evaluation.
 
 ```bash
 for seed in 0 1 2; do
@@ -74,69 +118,51 @@ for seed in 0 1 2; do
 done
 ```
 
-Each output directory contains `config.json`, `train.jsonl`, and `checkpoint.pt`. The checkpoint rule is the fixed final step for both variants. Log files record LM, state, explicit-event and contextual-event losses, exposure and elapsed time. Do not use test scores to select a checkpoint. Both variants use the same seed and deterministic story order; decoder initialization only occurs in Aux after LoRA is installed.
+Use the fixed final-step checkpoint. If VRAM requires another batch or
+accumulation setting, change it for both variants before final tests.
 
-## 4. Fresh independent probes
+## 4. Evaluate all variants with the same intervention
 
-For each seed and variant, extract `probe_train`, `validation`, and eventually `test_combined` with the matching checkpoint. First extract train/validation and select the probe without a test file:
+First run validation for all checkpoints. Once the protocol is frozen, evaluate
+`test_combined` for the base and all six checkpoints:
 
 ```bash
+.venv/bin/python experiments/issue-20-content-supervision/evaluate_state_swap.py \
+  --dataset-dir datasets/issue-20-v2 --split test_combined --variant base \
+  --output runs/issue-20/base-test_combined.jsonl
 for seed in 0 1 2; do
   for variant in lora_only aux; do
-    for split in probe_train validation; do
-      .venv/bin/python experiments/issue-20-content-supervision/extract_probe_features.py \
-        --dataset-dir datasets/issue-20-v2 --split "$split" --variant "$variant" \
-        --checkpoint runs/issue-20/$variant-seed-$seed/checkpoint.pt \
-        --output runs/issue-20/$variant-seed-$seed-$split.pt
-    done
-    .venv/bin/python experiments/issue-20-content-supervision/fit_probe.py \
-      --train-features runs/issue-20/$variant-seed-$seed-probe_train.pt \
-      --validation-features runs/issue-20/$variant-seed-$seed-validation.pt \
-      --field object_room --seed 0 \
-      --output-dir runs/issue-20/$variant-seed-$seed-probe-validation
+    .venv/bin/python experiments/issue-20-content-supervision/evaluate_state_swap.py \
+      --dataset-dir datasets/issue-20-v2 --split test_combined --variant "$variant" \
+      --checkpoint runs/issue-20/$variant-seed-$seed/checkpoint.pt \
+      --output runs/issue-20/$variant-seed-$seed-test_combined.jsonl
   done
 done
+.venv/bin/python experiments/issue-20-content-supervision/compare_state_swaps.py \
+  --base runs/issue-20/base-test_combined.jsonl \
+  --lora-only runs/issue-20/lora_only-seed-{0,1,2}-test_combined.jsonl \
+  --aux runs/issue-20/aux-seed-{0,1,2}-test_combined.jsonl \
+  --output runs/issue-20/state-swap-comparison.json
 ```
 
-This adapts PR #14's independent-probe comparison; it does not reproduce PR #14's exact feature or question protocol. PR #14 used one situation-level feature vector per episode and separate fixed-question classifiers, selecting pooling, layer and regularization on validation. Here the feature is the final-layer hidden vector at the **last sentence boundary of the complete story**. The fixed questions include `object_0_room` and `object_1_room`, meaning the room of the first or second object mentioned in that story. A separate linear classifier is fitted for each question. **Its only input is the hidden vector**: the entity reference, story, question text and answer are never concatenated to it. Entity references remain in feature metadata for labeling and paired auditing. The primary implicit slice contains objects whose most recent change of room was caused by their holder moving. It includes a later unchanged period; it does not require the last sentence itself to describe that move.
+The comparison averages both directions and surface variants inside each
+family, then uses a paired family bootstrap. Report base, LoRA-only and Aux
+effects at each layer, both directions separately, Aux minus LoRA-only per
+seed, self-patch effects, and absolute source-answer log probabilities.
+Repeat on `test_names`, `test_compositions` and `test_combined_long` as
+secondary checks using the frozen procedure.
 
-Each frozen model gets a fresh probe with the same architecture, weight-decay grid `(0, .01, .1)`, 25 epochs and probe seed. For each fixed question, feature means and standard deviations are fitted on `probe_train` only and reused unchanged on validation/test. Validation selects weight decay using implicit-update accuracy (then NLL). `previous_distinct_room` and `previous_distinct_holder` are excluded from auxiliary supervision and can be evaluated by repeating `fit_probe.py --field ...` using the same feature files. The holder task uses a separate `nobody` class. These targets are still indirectly inferable from supervised current states.
-
-After the protocol is frozen, extract final test features and run `fit_probe.py` with `--test-features ...`; this refits the same candidates deterministically and writes `predictions.jsonl`. Repeat for `test_names`, `test_compositions`, and `test_combined_long` as secondary slices. Run null, shuffled-feature and last-sentence lexical controls with `--control null`, `--control shuffled`, or `--control lexical` in separate fresh output directories. `lexical` selects the last room named in the final sentence and falls back to the probe-train majority class for that fixed question. The null control zeroes hidden features; shuffled control permutes them within each split. Feature files produced before this final-vector protocol must be extracted again.
-
-Primary test example for one seed/variant:
-
-```bash
-.venv/bin/python experiments/issue-20-content-supervision/extract_probe_features.py \
-  --dataset-dir datasets/issue-20-v2 --split test_combined --variant aux \
-  --checkpoint runs/issue-20/aux-seed-0/checkpoint.pt \
-  --output runs/issue-20/aux-seed-0-test_combined.pt
-.venv/bin/python experiments/issue-20-content-supervision/fit_probe.py \
-  --train-features runs/issue-20/aux-seed-0-probe_train.pt \
-  --validation-features runs/issue-20/aux-seed-0-validation.pt \
-  --test-features runs/issue-20/aux-seed-0-test_combined.pt \
-  --field object_room --seed 0 \
-  --output-dir runs/issue-20/aux-seed-0-primary
-```
-
-Repeat for all six checkpoints, then calculate the paired family bootstrap:
-
-```bash
-.venv/bin/python experiments/issue-20-content-supervision/compare_probes.py \
-  --baseline runs/issue-20/lora_only-seed-0-primary/predictions.jsonl \
-             runs/issue-20/lora_only-seed-1-primary/predictions.jsonl \
-             runs/issue-20/lora_only-seed-2-primary/predictions.jsonl \
-  --aux runs/issue-20/aux-seed-0-primary/predictions.jsonl \
-        runs/issue-20/aux-seed-1-primary/predictions.jsonl \
-        runs/issue-20/aux-seed-2-primary/predictions.jsonl \
-  --output runs/issue-20/primary-comparison.json
-```
-
-The script averages final implicit-update targets within stories and stories within families, then draws 10,000 paired family bootstrap samples. It reports each seed difference, mean, seed spread, interval and the prospective probe threshold (+3 percentage points; interval above zero; at least two improving seeds).
+A positive causal result requires a directional shift toward the donor answer
+in both directions, with a near-zero self-patch effect. It supports causal use
+of the swapped representation at that layer. Failure at these four one-token
+interventions does not establish absence of world information: it may be
+distributed across positions or layers. Report clean answer accuracy separately.
 
 ## 5. General-text NLL gate
 
-Prepare one **fixed external general-text corpus** before final test: UTF-8 JSONL, one nonempty `text` string per row, each at most 2048 tokens with the pinned tokenizer. Record its origin, licensing, filtering, version and SHA256. Use the *same* corpus for base, LoRA-only and Aux. This repository does not bundle an external general-text corpus.
+Keep one fixed external general-text JSONL corpus (nonempty `text` per row,
+at most 2048 tokens) for base, LoRA-only and Aux. Record origin, license,
+version, filtering and SHA256. This repository does not bundle that corpus.
 
 ```bash
 .venv/bin/python experiments/issue-20-content-supervision/evaluate_nll.py \
@@ -145,21 +171,14 @@ Prepare one **fixed external general-text corpus** before final test: UTF-8 JSON
   --output runs/issue-20/aux-seed-0-general-nll.json
 ```
 
-Repeat for all seeds and LoRA-only, plus base without `--checkpoint`. Require the mean Aux NLL to be no more than 0.05 nats/token worse than the paired LoRA-only mean. This gate is separate from probe accuracy.
+Repeat for all checkpoints and base. Use `check_nll.py` for the paired Aux vs
+LoRA-only gate (mean Aux increase at most 0.05 nats/token). This concerns general
+language quality, not world-state causality.
 
-```bash
-.venv/bin/python experiments/issue-20-content-supervision/check_nll.py \
-  --baseline runs/issue-20/lora_only-seed-0-general-nll.json \
-             runs/issue-20/lora_only-seed-1-general-nll.json \
-             runs/issue-20/lora_only-seed-2-general-nll.json \
-  --aux runs/issue-20/aux-seed-0-general-nll.json \
-        runs/issue-20/aux-seed-1-general-nll.json \
-        runs/issue-20/aux-seed-2-general-nll.json \
-  --output runs/issue-20/general-nll-gate.json
-```
+## 6. Record results
 
-## 6. Record results and limitations
-
-Save the exact dataset and script hashes, model/tokenizer revision, versions, seeds, all six configs/checkpoints, probe validation trials, per-story predictions, bootstrap settings, NLL corpus hash, peak VRAM/time, and example errors. Record results in issue #20 and an append-only `docs/decisions.md` entry. A positive probe result establishes accessibility under this readout; it does not prove causal use or persistent semantic memory.
-
-The current fixed questions refer to first and second objects or people by mention order; the synthetic world has two people and two objects. This probe does not test whether a system can parse a natural-language question and locate the named entity. The held-out composition test reserves one causal pattern, so it is narrower than arbitrary event recombination. PR #14's spatial data is an optional secondary transfer check with fresh probes and its original splits; no spatial examples are used in adapter training here.
+Save dataset and script hashes, model/tokenizer revision, versions, all seeds
+and checkpoints, per-pair JSONL, summaries, bootstrap output, NLL corpus hash,
+peak VRAM and timing. Record protocol amendments and results in issue #20 and
+`docs/decisions.md`. The experiment tests a local causal effect of a hidden
+vector; it does not by itself establish a complete or durable world model.

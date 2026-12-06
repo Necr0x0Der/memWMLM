@@ -16,6 +16,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from content_decoder import ContentDecoder
 from data import StoryDataset, collate_story_batch
+from state_layers import primary_layer
 from train import attach_content_lora, compute_batch_loss
 
 MODEL = "Qwen/Qwen3-4B"
@@ -91,6 +92,7 @@ def main() -> None:
     model.config.use_cache = False
     model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
     adapters = attach_content_lora(model)
+    decoder_layer_index = primary_layer(len(model.model.layers))
     model.train()
 
     decoder = None
@@ -105,6 +107,7 @@ def main() -> None:
     config["dataset_dir"] = str(args.dataset_dir)
     config["output_dir"] = str(args.output_dir)
     config.update({"data_sha256": sha256(data_path), "manifest_sha256": sha256(manifest_path),
+                   "decoder_layer_index": decoder_layer_index if args.variant == "aux" else None,
                    "tokenizer_class": type(tokenizer).__name__, "torch_version": torch.__version__,
                    "trainable_lora_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad),
                    "adapter_projections": len(adapters), "checkpoint_selection": "fixed_final_step"})
@@ -135,6 +138,7 @@ def main() -> None:
                 losses = compute_batch_loss(
                     model, decoder, batch, args.lambda_state,
                     args.lambda_explicit_event, args.lambda_context_event,
+                    decoder_layer_index=decoder_layer_index if decoder is not None else None,
                 )
                 (losses["total"] / args.grad_accum).backward()
                 for name, value in losses.items():

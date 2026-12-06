@@ -52,6 +52,8 @@ def inspect_batch(batch: dict) -> None:
 import torch
 
 from data import gather_sentence_hidden
+from state_layers import primary_layer
+from train import select_aux_hidden
 
 
 @torch.inference_mode()
@@ -68,15 +70,16 @@ def inspect_sentence_hidden(model, batch: dict) -> None:
         use_cache=False,
     )
 
-    final_hidden = outputs.hidden_states[-1]
+    layer_index = primary_layer(len(model.model.layers))
+    supervised_hidden = select_aux_hidden(outputs.hidden_states, layer_index)
 
     sentence_hidden = gather_sentence_hidden(
-        hidden_states=final_hidden,
+        hidden_states=supervised_hidden,
         sentence_end_indices=batch["sentence_end_indices"],
         sentence_mask=batch["sentence_mask"],
     )
 
-    print("Все токены:", tuple(final_hidden.shape))
+    print(f"Все токены после блока {layer_index + 1}:", tuple(supervised_hidden.shape))
     print("Концы предложений:", tuple(sentence_hidden.shape))
 
     for story_index in range(sentence_hidden.shape[0]):

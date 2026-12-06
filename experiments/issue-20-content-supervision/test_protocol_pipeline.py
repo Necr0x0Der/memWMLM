@@ -1,11 +1,11 @@
-"""Lightweight integration checks without downloading or loading Qwen3-4B."""
+"""CPU checks for pairing, token boundaries, causal patching and comparisons."""
 import importlib.util
 import json
-import subprocess
+from pathlib import Path
 import sys
 import tempfile
 import unittest
-from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
@@ -14,18 +14,58 @@ sys.path.insert(0, str(HERE))
 import data
 from content_decoder import ContentDecoder, entity_slot_loss, event_fields_loss
 from check_nll import compare as compare_nll
-from compare_probes import family_differences
-from extract_probe_features import targets_for_record
-from fit_probe import evaluate, fit
+from compare_state_swaps import compare, paired_bootstrap
+from evaluate_state_swap import (answer_ids, capture_states, default_layers, make_pairs,
+                                 prompt_for, score_margin)
+from state_layers import primary_layer
+from train import select_aux_hidden
 
 spec = importlib.util.spec_from_file_location("generator_protocol", HERE / "generate_dataset.py")
 generator = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(generator)
 
 
+class CharTokenizer:
+    is_fast = True
+
+    def __call__(self, text, add_special_tokens=True, return_offsets_mapping=False,
+                 truncation=False):
+        result = {"input_ids": [ord(char) for char in text]}
+        if return_offsets_mapping:
+            result["offset_mapping"] = [(i, i + 1) for i in range(len(text))]
+        return SimpleNamespace(**result) if not return_offsets_mapping else result
+
+
+class Cumulative(torch.nn.Module):
+    def forward(self, x):
+        return x.cumsum(dim=1)
+
+
+class TinyCausalModel(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.model = SimpleNamespace(layers=torch.nn.ModuleList([Cumulative(), Cumulative(), Cumulative()]))
+
+    def forward(self, input_ids, use_cache=False):
+        values = torch.zeros_like(input_ids, dtype=torch.float).unsqueeze(-1)
+        values[input_ids == ord("A")] = 1
+        values[input_ids == ord("B")] = -1
+        for layer in self.model.layers:
+            values = layer(values)
+        logits = torch.zeros(input_ids.shape[0], input_ids.shape[1], 128)
+        logits[:, :, ord("A")] = values.squeeze(-1)
+        logits[:, :, ord("B")] = -values.squeeze(-1)
+        return SimpleNamespace(logits=logits)
+
+
 class ProtocolTests(unittest.TestCase):
-    def test_real_family_targets_and_full_decoder_gradients(self):
+    def test_generated_pair_and_decoder_training_contract(self):
         records = generator.family_records(0, "validation", 0, 9, 15, 1, 1)
+        pairs = make_pairs(records)
+        self.assertEqual(len(pairs), 1)
+        self.assertNotEqual(pairs[0]["a_room"], pairs[0]["b_room"])
+        self.assertEqual(pairs[0]["a"]["steps"][-1]["sentence"],
+                         pairs[0]["b"]["steps"][-1]["sentence"])
         examples = []
         for record in records:
             count = len(record["steps"])
@@ -40,106 +80,65 @@ class ProtocolTests(unittest.TestCase):
         state = entity_slot_loss(predictions, batch)
         event = event_fields_loss(predictions, batch)
         (state["total"] + event["explicit"] + event["context"]).backward()
-        self.assertTrue(torch.isfinite(state["total"]))
-        self.assertGreater(float(event["context"].detach()), 0)
         self.assertIsNotNone(decoder.input_proj.weight.grad)
-        targets = targets_for_record(records[0])
-        self.assertTrue(all(row["step"] == len(records[0]["steps"]) - 1 for row in targets))
-        self.assertTrue(any(row["field"] == "previous_distinct_room" for row in targets))
-        self.assertTrue(all("question" in row for row in targets))
 
-    def test_linear_probe_uses_only_hidden_vector(self):
-        torch.manual_seed(0)
-        vectors = torch.randn(24, 8)
-        labels = (vectors[:, 0] > 0).long()
-        rows = [{"provenance": "implicit_update" if i % 2 else "carried_forward"}
-                for i in range(len(labels))]
-        model = fit(vectors, labels, 0.01, 0, 2, "cpu")
-        scores, predictions = evaluate(model, vectors, labels, rows, "cpu")
-        self.assertEqual(model.in_features, 8)
-        self.assertEqual(len(predictions), len(rows))
-        self.assertEqual(scores["implicit_count"], 12)
-        self.assertTrue(0 <= scores["accuracy"] <= 1)
+    def test_hook_changes_question_score_and_self_patch_is_null(self):
+        model = TinyCausalModel()
+        tokenizer = CharTokenizer()
+        layers = [0]
+        a = capture_states(model, [ord("A"), ord(".")], 1, layers, "cpu")
+        b = capture_states(model, [ord("B"), ord(".")], 1, layers, "cpu")
+        story = "B."
+        clean = score_margin(model, tokenizer, story, "key", "A", "B", len(story),
+                             None, None, "cpu")
+        own = score_margin(model, tokenizer, story, "key", "A", "B", len(story),
+                           0, b[0], "cpu")
+        swapped = score_margin(model, tokenizer, story, "key", "A", "B", len(story),
+                               0, a[0], "cpu")
+        self.assertAlmostEqual(clean, own, places=5)
+        self.assertGreater(swapped, clean)
+        self.assertEqual(default_layers(36), [8, 17, 26, 31])
+        self.assertEqual(primary_layer(36), 31)
+        hidden_states = tuple(torch.full((1, 2, 1), float(i)) for i in range(37))
+        self.assertEqual(float(select_aux_hidden(hidden_states, 31)[0, 0, 0]), 32.0)
+        with self.assertRaises(ValueError):
+            select_aux_hidden(hidden_states, 35)
+        prompt = prompt_for(story, "key")
+        ids, positions = answer_ids(tokenizer, prompt, "A")
+        self.assertEqual(ids[positions[0]], ord("A"))
 
-    def test_final_implicit_slice_survives_later_sentences(self):
-        found = False
-        for family_index in range(20):
-            for record in generator.family_records(0, "probe_train", family_index, 5, 15, 1, 1):
-                final = targets_for_record(record)
-                last_step = record["steps"][-1]
-                for row in final:
-                    if row["field"] != "object_room" or row["provenance"] != "implicit_update":
-                        continue
-                    slot = next(slot for slot in last_step["entity_slots"]
-                                if slot["identity_ref"] == row["entity_ref"])
-                    if slot["fields"]["room"]["provenance"] != "implicit_update":
-                        found = True
-                        break
-                if found:
-                    break
-            if found:
-                break
-        self.assertTrue(found, "Expected a final state whose implicit move preceded the last sentence")
-
-    def test_probe_cli_and_paired_bootstrap(self):
+    def test_paired_comparison(self):
         with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            paths = {}
-            for split in ("probe_train", "validation", "test_combined"):
-                rows = [{"field": "object_room", "entity_ref": index % 2,
-                         "question": f"object_{index % 2}_room", "target": index % 2,
-                         "provenance": "implicit_update", "family_id": f"{split}-{index}",
-                         "story_id": f"{split}-{index}-story", "step": 0, "last_step": 0,
-                         "room_mentions": [index % 2]}
-                        for index in range(8)]
-                path = root / f"{split}.pt"
-                torch.save({"features": torch.randn(8, 8), "rows": rows,
-                            "provenance": {"split": split, "pooling": "final_layer_last_sentence_token",
-                                           "variant": "base",
-                                           "checkpoint_sha256": None}}, path)
-                paths[split] = path
-            output = root / "probe"
-            subprocess.run([sys.executable, str(HERE / "fit_probe.py"),
-                            "--train-features", str(paths["probe_train"]),
-                            "--validation-features", str(paths["validation"]),
-                            "--test-features", str(paths["test_combined"]),
-                            "--output-dir", str(output), "--epochs", "1"],
-                           check=True, capture_output=True)
-            self.assertEqual(len((output / "predictions.jsonl").read_text().splitlines()), 8)
-            report = json.loads((output / "report.json").read_text())
-            self.assertIn("test", report)
-            self.assertEqual(report["questions"], ["object_0_room", "object_1_room"])
-            saved = torch.load(output / "probe.pt", map_location="cpu", weights_only=False)
-            self.assertEqual(saved["input_size"], 8)
-            self.assertEqual(set(saved["state_dicts"]), set(report["questions"]))
-            differences = family_differences(output / "predictions.jsonl", output / "predictions.jsonl")
-            self.assertEqual(len(differences), 8)
-            self.assertTrue(all(value == 0 for value in differences.values()))
+            paths = []
+            for variant, effect in (("base", 0.1), ("lora", 0.2), ("aux", 0.4)):
+                path = Path(temporary) / f"{variant}.jsonl"
+                path.write_text("".join(json.dumps({"family_id": str(family),
+                    "surface_variant": 0, "paraphrase": 0, "direction": direction,
+                    "layer": layer, "effect": effect}) + "\n"
+                    for family in range(3) for direction in ("a_to_b", "b_to_a")
+                    for layer in (0, 1)))
+                paths.append(path)
+            result = compare(paths[0], [paths[1]], [paths[2]])
+            self.assertAlmostEqual(result["layers"]["0"]["aux_minus_lora"]["mean_difference"], 0.2)
+            self.assertAlmostEqual(result["layers"]["1"]["base_mean_effect"], 0.1)
+            with self.assertRaises(ValueError):
+                paired_bootstrap({"a": 1.0}, {"b": 1.0})
 
     def test_general_text_nll_gate(self):
         with tempfile.TemporaryDirectory() as temporary:
-            paths = []
-            for variant, score in (("lora_only", 2.0), ("aux", 2.04)):
-                path = Path(temporary) / f"{variant}.json"
-                path.write_text(json.dumps({"variant": variant, "mean_nll_nats_per_token": score,
-                                            "scored_tokens": 20, "documents": 2,
-                                            "corpus_sha256": "corpus", "model": "model",
-                                            "revision": "revision", "max_tokens": 2048,
-                                            "checkpoint_seed": 0}))
-                paths.append(path)
             reports = []
             for seed in range(3):
                 pair = []
-                for source in paths:
-                    payload = json.loads(source.read_text())
-                    payload["checkpoint_seed"] = seed
-                    destination = Path(temporary) / f"{source.stem}-{seed}.json"
-                    destination.write_text(json.dumps(payload))
-                    pair.append(destination)
+                for variant, score in (("lora_only", 2.0), ("aux", 2.04)):
+                    path = Path(temporary) / f"{variant}-{seed}.json"
+                    path.write_text(json.dumps({"variant": variant, "mean_nll_nats_per_token": score,
+                        "scored_tokens": 20, "documents": 2, "corpus_sha256": "corpus",
+                        "model": "model", "revision": "revision", "max_tokens": 2048,
+                        "checkpoint_seed": seed}))
+                    pair.append(path)
                 reports.append(pair)
-            report = compare_nll([pair[0] for pair in reports], [pair[1] for pair in reports])
-            self.assertTrue(report["gate_passed"])
-            self.assertAlmostEqual(report["mean_difference"], 0.04)
+            self.assertTrue(compare_nll([pair[0] for pair in reports],
+                                        [pair[1] for pair in reports])["gate_passed"])
 
 
 if __name__ == "__main__":

@@ -37,6 +37,14 @@ from data import gather_sentence_hidden
 from content_decoder import entity_slot_loss, event_fields_loss
 
 
+def select_aux_hidden(hidden_states: tuple[torch.Tensor, ...], block_index: int) -> torch.Tensor:
+    """Return output of a non-final, zero-based decoder block."""
+    if not 0 <= block_index < len(hidden_states) - 2:
+        raise ValueError("Aux requires a non-final decoder block index")
+    # hidden_states[0] is the embedding; [i+1] is output of block i.
+    return hidden_states[block_index + 1]
+
+
 def compute_batch_loss(
     model,
     decoder,
@@ -44,6 +52,7 @@ def compute_batch_loss(
     lambda_state: float = 1.0,
     lambda_explicit_event: float = 1.0,
     lambda_context_event: float = 1.0,
+    decoder_layer_index: int | None = None,
 ) -> dict[str, torch.Tensor]:
     """Compute the matched LM objective, with optional content supervision."""
 
@@ -66,9 +75,11 @@ def compute_batch_loss(
     lm_loss = outputs.loss
     if decoder is None:
         return {"total": lm_loss, "lm": lm_loss}
+    if decoder_layer_index is None:
+        raise ValueError("Aux requires a decoder block index")
 
     sentence_hidden = gather_sentence_hidden(
-        hidden_states=outputs.hidden_states[-1],
+        hidden_states=select_aux_hidden(outputs.hidden_states, decoder_layer_index),
         sentence_end_indices=batch["sentence_end_indices"],
         sentence_mask=batch["sentence_mask"],
     )
@@ -105,6 +116,7 @@ def train_one_step(
     lambda_state: float = 1.0,
     lambda_explicit_event: float = 1.0,
     lambda_context_event: float = 1.0,
+    decoder_layer_index: int | None = None,
 ) -> dict[str, float]:
     """Посчитать loss и один раз обновить LoRA и decoder."""
 
@@ -117,6 +129,7 @@ def train_one_step(
         lambda_state=lambda_state,
         lambda_explicit_event=lambda_explicit_event,
         lambda_context_event=lambda_context_event,
+        decoder_layer_index=decoder_layer_index,
     )
 
     losses["total"].backward()

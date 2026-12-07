@@ -167,10 +167,13 @@ distributed across positions or layers. Report clean answer accuracy separately.
 Keep one fixed external general-text JSONL corpus (nonempty `text` per row,
 at most 2048 tokens) for base, LoRA-only and Aux. Record origin, license,
 version, filtering and SHA256. This repository does not bundle that corpus.
+The path below is a placeholder: first prepare your own corpus file and replace
+`/path/to/general-text.jsonl` with its real absolute path. Do not use the
+synthetic issue-20 stories as this general-text check.
 
 ```bash
 .venv/bin/python experiments/issue-20-content-supervision/evaluate_nll.py \
-  --corpus datasets/issue-20-general-text.jsonl --variant aux \
+  --corpus /path/to/general-text.jsonl --variant aux \
   --checkpoint runs/issue-20/aux-seed-0/checkpoint.pt \
   --output runs/issue-20/aux-seed-0-general-nll.json
 ```

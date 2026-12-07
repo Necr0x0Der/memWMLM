@@ -34,6 +34,12 @@ def main():
     parser.add_argument("--allow-download", action="store_true")
     parser.add_argument("--max-tokens", type=int, default=2048)
     args = parser.parse_args()
+    if not args.corpus.is_file():
+        parser.error(
+            f"Corpus not found: {args.corpus}. --corpus must point to an existing "
+            "UTF-8 JSONL file with one nonempty text field per row; the repository "
+            "does not provide this general-text corpus."
+        )
     if not torch.cuda.is_available():
         parser.error("CUDA GPU required")
     if args.output.exists():

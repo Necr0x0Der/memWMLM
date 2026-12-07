@@ -2,6 +2,7 @@
 import importlib.util
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -181,6 +182,18 @@ class ProtocolTests(unittest.TestCase):
                 reports.append(pair)
             self.assertTrue(compare_nll([pair[0] for pair in reports],
                                         [pair[1] for pair in reports])["gate_passed"])
+
+    def test_missing_general_text_corpus_is_reported_before_model_loading(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            missing = Path(temporary) / "missing.jsonl"
+            result = subprocess.run(
+                [sys.executable, str(HERE / "evaluate_nll.py"),
+                 "--corpus", str(missing), "--variant", "base",
+                 "--output", str(Path(temporary) / "score.json")],
+                capture_output=True, text=True,
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("Corpus not found", result.stderr)
 
 
 if __name__ == "__main__":

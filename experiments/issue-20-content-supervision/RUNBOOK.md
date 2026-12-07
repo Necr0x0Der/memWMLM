@@ -177,6 +177,36 @@ done
 Use the fixed final-step checkpoint. If VRAM requires another batch or
 accumulation setting, change it for both variants before final tests.
 
+### Check whether the saved Aux decoder reconstructs unseen states
+
+This uses the original plain stories, with no question or A/B options. It
+loads the Aux checkpoint, reads the output of block 31 at the final sentence,
+and evaluates its saved decoder against the final entity slots. Predicted
+entity identities must match the gold identities before any field counts as
+correct; the evaluator does not use gold identities to assign decoder slots.
+Run a small training subset first to check that the saved decoder works, then
+evaluate held-out splits. `test_names` changes names but keeps trained event
+compositions; `test_compositions` keeps trained names but changes composition.
+
+```bash
+for split in adapter_train validation test_names test_compositions; do
+  extra=()
+  if [ "$split" = adapter_train ]; then extra=(--max-examples 100); fi
+  .venv/bin/python experiments/issue-20-content-supervision/evaluate_decoder_state.py \
+    --dataset-dir datasets/issue-20-v2 --split "$split" \
+    --checkpoint runs/issue-20/aux-seed-0/checkpoint.pt \
+    --output "runs/issue-20/aux-seed-0-$split-decoder-state.json" \
+    "${extra[@]}"
+done
+```
+
+Each summary JSON reports object-room accuracy, exact final-state accuracy,
+identity and field accuracy. A neighboring JSONL contains predictions and
+gold fields for each story. Low training accuracy means the saved decoder is
+not being reproduced; high training accuracy with low held-out accuracy means
+the learned decoding does not transfer. These are reconstruction measurements,
+not evidence that Qwen uses the decoded state to answer without the story.
+
 ## 4. Evaluate all variants with the same intervention
 
 First run validation for all checkpoints and inspect clean accuracy and

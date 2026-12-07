@@ -1,5 +1,6 @@
 """CPU checks for pairing, token boundaries, causal patching and comparisons."""
 import importlib.util
+import copy
 import json
 from pathlib import Path
 import subprocess
@@ -21,6 +22,7 @@ from evaluate_state_swap import (answer_ids, capture_states, default_layers, mak
                                  encoded_with_boundary, prompt_for, score_margin,
                                  story_prefix_and_question)
 import evaluate_joint_state_swap as joint_swap
+from evaluate_decoder_state import decode_slots, score_final_state
 from state_layers import primary_layer
 from train import select_aux_hidden
 
@@ -235,6 +237,35 @@ class ProtocolTests(unittest.TestCase):
         self.assertGreater(swapped["margin"], clean)
         self.assertEqual(len(model.model.layers[0]._forward_hooks), 0)
         self.assertEqual(len(model.model.layers[1]._forward_hooks), 0)
+
+    def test_decoder_state_scoring_uses_predicted_identity_without_oracle_matching(self):
+        record = generator.family_records(0, "validation", 0, 9, 15, 1, 1)[0]
+        gold = copy.deepcopy(record["steps"][-1]["entity_slots"])
+        scores, _ = score_final_state(list(reversed(gold)), record)
+        self.assertEqual(scores["correct_object_rooms"], scores["object_rooms"])
+        self.assertEqual(scores["exact_final_states"], 1)
+        missing = [slot for slot in gold if slot["kind"] != "object"]
+        scores, _ = score_final_state(missing, record)
+        self.assertEqual(scores["correct_object_rooms"], 0)
+        self.assertEqual(scores["exact_final_states"], 0)
+        duplicate = gold + [copy.deepcopy(gold[-1])]
+        scores, _ = score_final_state(duplicate, record)
+        self.assertEqual(scores["exact_final_states"], 0)
+
+    def test_decoder_slot_argmax_decodes_only_existing_slots(self):
+        prediction = {
+            "slot_exists": torch.tensor([[[[0., 4.], [4., 0.]]]]),
+            "kind": torch.tensor([[[[0., 4.], [4., 0.]]]]),
+            "identity": torch.zeros(1, 1, 2, 10),
+            "state_status": torch.zeros(1, 1, 2, 3, 3),
+            "state_value": torch.zeros(1, 1, 2, 3, 10),
+        }
+        prediction["identity"][0, 0, 0, 3] = 4.
+        prediction["state_value"][0, 0, 0, 0, 7] = 4.
+        slots = decode_slots(prediction)
+        self.assertEqual(len(slots), 1)
+        self.assertEqual((slots[0]["kind"], slots[0]["identity_ref"]), ("object", 3))
+        self.assertEqual(slots[0]["fields"]["room"], {"status": "value", "value_ref": 7})
 
     def test_paired_comparison(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -1,7 +1,7 @@
 # Generated stories and slot targets for issue #20
 
 Dataset generator for [Direction C: content supervision](https://github.com/Necr0x0Der/memWMLM/issues/20).
-It produces ordinary English stories for Qwen plus structured state/event targets for a training-only decoder. The `entities`, `steps`, and debug fields are labels and metadata; training feeds only `text` to Qwen. Evaluation appends a generated question.
+It produces ordinary English stories for Qwen plus structured state/event targets for a training-only decoder. The `entities`, `steps`, and debug fields are labels and metadata; training feeds only `text` to Qwen. Causal state-swap evaluation appends a generated question.
 
 For the causal state-swap evaluation, matched training and NLL check, follow [RUNBOOK.md](RUNBOOK.md). Existing data can be reused if its generator and split hashes match the manifest.
 
@@ -91,6 +91,10 @@ loss = next_token_loss
 ```
 
 Map sentence character offsets to token boundaries with the exact training tokenizer and save that tokenizer/version in the training manifest.
+
+`evaluate_decoder_state.py` loads the saved Aux decoder and measures final-state
+reconstruction on plain stories without questions. It reports object-room and
+exact-state accuracy on held-out splits; see [RUNBOOK.md](RUNBOOK.md).
 
 ## Causal state-swap evaluation
 

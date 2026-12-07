@@ -79,11 +79,52 @@ def encoded_with_boundary(tokenizer, text: str, boundary: int) -> tuple[list[int
     return encoded["input_ids"][:position + 1], position
 
 
-def answer_ids(tokenizer, prompt: str, answer: str,
-               boundary: int) -> tuple[list[int], list[int], int]:
-    """Concatenate tokenized story, question and answer without boundary retokenization."""
-    story_ids, position = encoded_with_boundary(tokenizer, prompt[:boundary], boundary)
-    question_ids = tokenizer(prompt[boundary:], add_special_tokens=False).input_ids
+def story_prefix_and_question(tokenizer, story: str, object_name: str,
+                              prompt_style: str,
+                              room_options: tuple[str, str] | None = None,
+                              ) -> tuple[list[int], int, list[int]]:
+    """Build a stable story prefix and the later question tokens."""
+    if prompt_style == "legacy_raw":
+        story_ids, position = encoded_with_boundary(tokenizer, story, len(story))
+        question_ids = tokenizer(prompt_for(story, object_name)[len(story):],
+                                 add_special_tokens=False).input_ids
+        return story_ids, position, question_ids
+    if prompt_style not in ("chat_room", "chat_choice"):
+        raise ValueError(f"Unknown prompt style: {prompt_style}")
+    marker = "__MEMWMLM_STORY_MARKER__"
+    if prompt_style == "chat_choice":
+        if room_options is None or len(room_options) != 2 or room_options[0] == room_options[1]:
+            raise ValueError("chat_choice requires two distinct room options")
+        question = (f"Which room is the {object_name} in now?\n"
+                    f"A: {room_options[0]}\nB: {room_options[1]}\n"
+                    "Answer with only A or B.")
+    else:
+        question = (f"Which room is the {object_name} in now?\n"
+                    "Answer with exactly one room name, not a person's name.")
+    task = f"Story:\n{marker}\n\nQuestion: {question}"
+    rendered = tokenizer.apply_chat_template(
+        [{"role": "user", "content": task}], tokenize=False,
+        add_generation_prompt=True, enable_thinking=False,
+    )
+    if rendered.count(marker) != 1:
+        raise ValueError("Chat template did not preserve the story marker")
+    before, after = rendered.split(marker)
+    before_ids = tokenizer(before, add_special_tokens=False).input_ids
+    story_ids = tokenizer(story, add_special_tokens=False).input_ids
+    question_ids = tokenizer(after, add_special_tokens=False).input_ids
+    if not story_ids:
+        raise ValueError("Story has no tokens")
+    prefix_ids = before_ids + story_ids
+    return prefix_ids, len(prefix_ids) - 1, question_ids
+
+
+def answer_ids(tokenizer, story: str, object_name: str, answer: str,
+               prompt_style: str = "legacy_raw",
+               room_options: tuple[str, str] | None = None,
+               ) -> tuple[list[int], list[int], int]:
+    """Concatenate story, question and answer without boundary retokenization."""
+    story_ids, position, question_ids = story_prefix_and_question(
+        tokenizer, story, object_name, prompt_style, room_options)
     candidate_ids = tokenizer(answer, add_special_tokens=False).input_ids
     if not question_ids or not candidate_ids:
         raise ValueError("Question and answer must each contain tokens")
@@ -111,9 +152,12 @@ def capture_states(model, ids: list[int], position: int, layers: list[int], devi
     return saved
 
 
-def score_answer(model, tokenizer, prompt: str, answer: str, boundary: int,
-                 layer: int | None, vector: torch.Tensor | None, device: str) -> float:
-    ids, answer_positions, position = answer_ids(tokenizer, prompt, answer, boundary)
+def score_answer(model, tokenizer, story: str, object_name: str, answer: str,
+                 layer: int | None, vector: torch.Tensor | None, device: str,
+                 prompt_style: str = "legacy_raw",
+                 room_options: tuple[str, str] | None = None) -> float:
+    ids, answer_positions, position = answer_ids(
+        tokenizer, story, object_name, answer, prompt_style, room_options)
     handle = None
     if layer is not None:
         if vector is None:
@@ -137,17 +181,25 @@ def score_answer(model, tokenizer, prompt: str, answer: str, boundary: int,
 
 def score_margin(model, tokenizer, story: str, object_name: str, source_room: str,
                  target_room: str, boundary: int, layer: int | None,
-                 vector: torch.Tensor | None, device: str) -> float:
+                 vector: torch.Tensor | None, device: str,
+                 prompt_style: str = "legacy_raw") -> float:
     return score_pair(model, tokenizer, story, object_name, source_room,
-                      target_room, boundary, layer, vector, device)["margin"]
+                      target_room, boundary, layer, vector, device, prompt_style)["margin"]
 
 
 def score_pair(model, tokenizer, story: str, object_name: str, source_room: str,
                target_room: str, boundary: int, layer: int | None,
-               vector: torch.Tensor | None, device: str) -> dict[str, float]:
-    prompt = prompt_for(story, object_name)
-    source = score_answer(model, tokenizer, prompt, source_room, boundary, layer, vector, device)
-    target = score_answer(model, tokenizer, prompt, target_room, boundary, layer, vector, device)
+               vector: torch.Tensor | None, device: str,
+               prompt_style: str = "legacy_raw") -> dict[str, float]:
+    if boundary != len(story):
+        raise ValueError("Story boundary does not match story length")
+    room_options = tuple(sorted((source_room, target_room))) if prompt_style == "chat_choice" else None
+    source_answer = ("A" if source_room == room_options[0] else "B") if room_options else source_room
+    target_answer = ("A" if target_room == room_options[0] else "B") if room_options else target_room
+    source = score_answer(model, tokenizer, story, object_name, source_answer,
+                          layer, vector, device, prompt_style, room_options)
+    target = score_answer(model, tokenizer, story, object_name, target_answer,
+                          layer, vector, device, prompt_style, room_options)
     return {"source_logprob": source, "target_logprob": target, "margin": source - target}
 
 
@@ -196,6 +248,9 @@ def main() -> None:
     parser.add_argument("--revision", default=REVISION)
     parser.add_argument("--allow-download", action="store_true")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--prompt-style", choices=("chat_choice", "chat_room", "legacy_raw"),
+                        default="chat_choice",
+                        help="chat_choice uses one-token A/B room choices; chat_room requests a room name; legacy_raw reproduces prior runs")
     parser.add_argument("--max-families", type=int, default=None,
                         help="Development smoke runs only; omit for final tests")
     args = parser.parse_args()
@@ -239,23 +294,29 @@ def main() -> None:
             members = (("a_to_b", pair["a"], pair["b"], pair["a_room"], pair["b_room"]),
                        ("b_to_a", pair["b"], pair["a"], pair["b_room"], pair["a_room"]))
             for direction, donor, target, source_room, target_room in members:
-                source_ids, source_pos = encoded_with_boundary(tokenizer, donor["text"], len(donor["text"]))
+                room_options = (tuple(sorted((source_room, target_room)))
+                                if args.prompt_style == "chat_choice" else None)
+                source_ids, source_pos, _ = story_prefix_and_question(
+                    tokenizer, donor["text"], pair["object"], args.prompt_style, room_options)
                 source_vectors = capture_states(model, source_ids, source_pos, layers, args.device)
-                target_ids, target_pos = encoded_with_boundary(tokenizer, target["text"], len(target["text"]))
+                target_ids, target_pos, _ = story_prefix_and_question(
+                    tokenizer, target["text"], pair["object"], args.prompt_style, room_options)
                 self_vectors = capture_states(model, target_ids, target_pos, layers, args.device)
                 clean = score_pair(model, tokenizer, target["text"], pair["object"],
-                                   source_room, target_room, len(target["text"]), None, None, args.device)
+                                   source_room, target_room, len(target["text"]), None, None,
+                                   args.device, args.prompt_style)
                 for layer in layers:
                     swapped = score_pair(model, tokenizer, target["text"], pair["object"],
                                          source_room, target_room, len(target["text"]),
-                                         layer, source_vectors[layer], args.device)
+                                         layer, source_vectors[layer], args.device, args.prompt_style)
                     own = score_pair(model, tokenizer, target["text"], pair["object"],
                                      source_room, target_room, len(target["text"]),
-                                     layer, self_vectors[layer], args.device)
+                                     layer, self_vectors[layer], args.device, args.prompt_style)
                     row = {"family_id": pair["key"][0], "surface_variant": pair["key"][1],
                            "paraphrase": pair["key"][2], "direction": direction,
                            "object": pair["object"], "source_room": source_room,
                            "target_room": target_room, "layer": layer,
+                           "prompt_style": args.prompt_style,
                            "clean_margin": clean["margin"], "swap_margin": swapped["margin"],
                            "self_margin": own["margin"],
                            "clean_source_logprob": clean["source_logprob"],
@@ -273,7 +334,12 @@ def main() -> None:
               "manifest_sha256": sha256(manifest_path), "checkpoint_sha256": checkpoint_hash,
               "checkpoint_seed": checkpoint_seed, "layers_zero_based": layers,
               "primary_layer_zero_based": primary,
-              "layer_selection": list(DEPTH_FRACTIONS), "prompt": "Question: Where is the {object}? / Answer:",
+              "layer_selection": list(DEPTH_FRACTIONS), "prompt_style": args.prompt_style,
+              "prompt": ("Qwen chat: Which room is the {object} in now? A: {first_room} B: {second_room}; answer only A or B."
+                         if args.prompt_style == "chat_choice" else
+                         "Qwen chat: Which room is the {object} in now? Answer with exactly one room name, not a person's name."
+                         if args.prompt_style == "chat_room" else
+                         "Question: Where is the {object}? / Answer:"),
               "score": "mean answer-token log probability; source minus target room",
               "families": len({row["family_id"] for row in rows}), "rows": len(rows),
               "by_layer": {str(layer): {

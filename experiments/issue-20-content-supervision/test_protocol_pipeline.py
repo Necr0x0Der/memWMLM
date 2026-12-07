@@ -17,7 +17,8 @@ from content_decoder import ContentDecoder, entity_slot_loss, event_fields_loss
 from check_nll import compare as compare_nll
 from compare_state_swaps import compare, paired_bootstrap
 from evaluate_state_swap import (answer_ids, capture_states, default_layers, make_pairs,
-                                 encoded_with_boundary, prompt_for, score_margin)
+                                 encoded_with_boundary, prompt_for, score_margin,
+                                 story_prefix_and_question)
 from state_layers import primary_layer
 from train import select_aux_hidden
 
@@ -58,6 +59,12 @@ class BoundaryMergingTokenizer(CharTokenizer):
         if return_offsets_mapping:
             result["offset_mapping"] = offsets
         return SimpleNamespace(**result) if not return_offsets_mapping else result
+
+
+class ChatTokenizer(CharTokenizer):
+    def apply_chat_template(self, messages, tokenize, add_generation_prompt, enable_thinking):
+        assert not tokenize and add_generation_prompt and not enable_thinking
+        return f"<user>\n{messages[0]['content']}\n</user>\n<assistant>\n"
 
 
 class Cumulative(torch.nn.Module):
@@ -127,8 +134,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertEqual(float(select_aux_hidden(hidden_states, 31)[0, 0, 0]), 32.0)
         with self.assertRaises(ValueError):
             select_aux_hidden(hidden_states, 35)
-        prompt = prompt_for(story, "key")
-        ids, positions, position = answer_ids(tokenizer, prompt, "A", len(story))
+        ids, positions, position = answer_ids(tokenizer, story, "key", "A")
         self.assertEqual(ids[positions[0]], ord("A"))
         self.assertEqual(position, 1)
 
@@ -150,6 +156,62 @@ class ProtocolTests(unittest.TestCase):
         self.assertAlmostEqual(clean, self_patch, places=5)
         self.assertGreater(swap, clean)
 
+    def test_chat_room_uses_same_story_prefix_for_capture_and_scoring(self):
+        model = TinyCausalModel()
+        tokenizer = ChatTokenizer()
+        a_prefix, a_pos, _ = story_prefix_and_question(tokenizer, "A.", "key", "chat_room")
+        b_prefix, b_pos, _ = story_prefix_and_question(tokenizer, "B.", "key", "chat_room")
+        self.assertEqual(a_prefix[:-2], b_prefix[:-2])
+        ids, answer_positions, scored_pos = answer_ids(tokenizer, "B.", "key", "A", "chat_room")
+        self.assertEqual(ids[:len(b_prefix)], b_prefix)
+        self.assertEqual(scored_pos, b_pos)
+        self.assertEqual(ids[answer_positions[0]], ord("A"))
+        a = capture_states(model, a_prefix, a_pos, [0], "cpu")
+        b = capture_states(model, b_prefix, b_pos, [0], "cpu")
+        clean = score_margin(model, tokenizer, "B.", "key", "A", "B", 2,
+                             None, None, "cpu", "chat_room")
+        own = score_margin(model, tokenizer, "B.", "key", "A", "B", 2,
+                           0, b[0], "cpu", "chat_room")
+        swapped = score_margin(model, tokenizer, "B.", "key", "A", "B", 2,
+                               0, a[0], "cpu", "chat_room")
+        self.assertAlmostEqual(clean, own, places=5)
+        self.assertGreater(swapped, clean)
+
+    def test_chat_choice_scores_single_token_letters(self):
+        tokenizer = ChatTokenizer()
+        options = ("archive", "nursery")
+        prefix, position, suffix = story_prefix_and_question(
+            tokenizer, "B.", "key", "chat_choice", options)
+        rendered = tokenizer.apply_chat_template(
+            [{"role": "user", "content":
+              "Story:\nB.\n\nQuestion: Which room is the key in now?\n"
+              "A: archive\nB: nursery\nAnswer with only A or B."}],
+            tokenize=False, add_generation_prompt=True, enable_thinking=False)
+        self.assertEqual("".join(map(chr, prefix + suffix)), rendered)
+        ids_a, positions_a, pos_a = answer_ids(
+            tokenizer, "B.", "key", "A", "chat_choice", options)
+        ids_b, positions_b, pos_b = answer_ids(
+            tokenizer, "B.", "key", "B", "chat_choice", options)
+        self.assertEqual((position, pos_a, pos_b), (position, position, position))
+        self.assertEqual(len(positions_a), 1)
+        self.assertEqual(len(positions_b), 1)
+        self.assertEqual(ids_a[:positions_a[0]], ids_b[:positions_b[0]])
+        self.assertIn("archive", rendered)
+        self.assertIn("nursery", rendered)
+        model = TinyCausalModel()
+        donor_prefix, donor_pos, _ = story_prefix_and_question(
+            tokenizer, "A.", "key", "chat_choice", options)
+        donor = capture_states(model, donor_prefix, donor_pos, [0], "cpu")
+        own = capture_states(model, prefix, position, [0], "cpu")
+        clean = score_margin(model, tokenizer, "B.", "key", "archive", "nursery", 2,
+                             None, None, "cpu", "chat_choice")
+        self_patch = score_margin(model, tokenizer, "B.", "key", "archive", "nursery", 2,
+                                  0, own[0], "cpu", "chat_choice")
+        swapped = score_margin(model, tokenizer, "B.", "key", "archive", "nursery", 2,
+                               0, donor[0], "cpu", "chat_choice")
+        self.assertAlmostEqual(clean, self_patch, places=5)
+        self.assertGreater(swapped, clean)
+
     def test_paired_comparison(self):
         with tempfile.TemporaryDirectory() as temporary:
             paths = []
@@ -164,6 +226,12 @@ class ProtocolTests(unittest.TestCase):
             result = compare(paths[0], [paths[1]], [paths[2]])
             self.assertAlmostEqual(result["layers"]["0"]["aux_minus_lora"]["mean_difference"], 0.2)
             self.assertAlmostEqual(result["layers"]["1"]["base_mean_effect"], 0.1)
+            self.assertEqual(result["prompt_style"], "legacy_raw")
+            aux_rows = [json.loads(line) for line in paths[2].read_text().splitlines()]
+            aux_rows[0]["prompt_style"] = "chat_room"
+            paths[2].write_text("".join(json.dumps(row) + "\n" for row in aux_rows))
+            with self.assertRaisesRegex(ValueError, "different prompt styles"):
+                compare(paths[0], [paths[1]], [paths[2]])
             with self.assertRaises(ValueError):
                 paired_bootstrap({"a": 1.0}, {"b": 1.0})
 

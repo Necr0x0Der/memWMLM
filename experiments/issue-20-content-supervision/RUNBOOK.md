@@ -6,6 +6,19 @@ comparison is the directional change in the model's own answer likelihood after
 swapping a state from a counterfactual story. No probe or trained decoder is used
 at evaluation time.
 
+**Prompt amendment (2026-12-07).** The original `legacy_raw` scoring format
+preferred one room name for both members of most counterfactual pairs, and the
+held-out `test_combined` split has already been inspected. The evaluator now
+defaults to `chat_choice`: Qwen's chat template with thinking disabled and
+two room options, answered by a single token `A` or `B`. The room options are
+alphabetically ordered and stay the same in both directions of each pair.
+This avoids comparing room names with different token counts. Validate this new
+format on `validation` before further test runs. Treat reruns on the already
+inspected `test_combined` split as exploratory; a confirmatory claim needs a
+fresh held-out test. Existing checkpoints and stories can be reused for this
+prompt diagnostic. Aux was trained on plain stories, so chat formatting also
+changes its input context; report that limitation.
+
 The earlier bAbI experiments already removed the source story from the
 application context and answered through trained writer/reader memory cells,
 with null, shuffled and counterfactual-memory controls. This run does not
@@ -69,18 +82,23 @@ unused here. Do not put entity tables, state labels or answers in the model inpu
 
 ## 2. Run the frozen base model first
 
-Use validation for a smoke run and inspection. The evaluator asks `Where is the
-{object}?` and scores both room names by mean log probability per answer token.
+Use validation for a smoke run and inspection. The evaluator wraps the story
+and question in Qwen's chat template with `enable_thinking=False`, asks
+`Which room is the {object} in now?`, lists two room options, and scores the
+single-token answers `A` and `B`. `chat_room` remains available to inspect
+room-name answers, but it is not the primary comparison because room names
+have different token lengths.
 The margin is donor-room score minus target-room score. A positive swap effect
 therefore means movement toward the donor answer.
 
 ```bash
 .venv/bin/python experiments/issue-20-content-supervision/evaluate_state_swap.py \
   --dataset-dir datasets/issue-20-v2 --split validation --variant base \
-  --max-families 10 --output runs/issue-20/base-validation-smoke.jsonl
+  --prompt-style chat_choice --max-families 10 \
+  --output runs/issue-20/base-validation-chat_choice-smoke.jsonl
 .venv/bin/python experiments/issue-20-content-supervision/evaluate_state_swap.py \
   --dataset-dir datasets/issue-20-v2 --split validation --variant base \
-  --output runs/issue-20/base-validation.jsonl
+  --prompt-style chat_choice --output runs/issue-20/base-validation-chat_choice.jsonl
 ```
 
 Each JSONL has a neighboring `.summary.json`. Inspect clean accuracy and the
@@ -94,10 +112,13 @@ For each pair and layer, the evaluator runs A→B and B→A. It captures a hidde
 vector after the chosen transformer block at the last story token and inserts
 it at the same point while processing the target story and question. A patch
 after the last block would not reach the question.
-The story, question suffix and each candidate answer are tokenized separately
-and their token IDs concatenated. This keeps the story token sequence identical
-in the capture and scoring passes even when the tokenizer would otherwise
-merge punctuation at the story/question boundary.
+The chat prefix, story, question suffix and each candidate answer are tokenized
+separately and their token IDs concatenated. This keeps the story token
+sequence identical in the capture and scoring passes even when the tokenizer
+would otherwise merge punctuation at the story/question boundary. Use
+`--prompt-style legacy_raw` only to reproduce the earlier raw-prompt scores;
+never mix prompt styles in a comparison. The separately tokenized `A` and `B`
+answers are each one token with the pinned Qwen3-4B tokenizer.
 
 ## 3. Train matched variants
 
@@ -127,26 +148,30 @@ accumulation setting, change it for both variants before final tests.
 
 ## 4. Evaluate all variants with the same intervention
 
-First run validation for all checkpoints. Once the protocol is frozen, evaluate
-`test_combined` for the base and all six checkpoints:
+First run validation for all checkpoints and inspect clean accuracy and
+self-patch effects. The following rerun of the already inspected
+`test_combined` split is exploratory. Use new output names to preserve the
+earlier raw-prompt files:
 
 ```bash
 .venv/bin/python experiments/issue-20-content-supervision/evaluate_state_swap.py \
   --dataset-dir datasets/issue-20-v2 --split test_combined --variant base \
-  --output runs/issue-20/base-test_combined.jsonl
+  --prompt-style chat_choice \
+  --output runs/issue-20/base-test_combined-chat_choice.jsonl
 for seed in 0 1 2; do
   for variant in lora_only aux; do
     .venv/bin/python experiments/issue-20-content-supervision/evaluate_state_swap.py \
       --dataset-dir datasets/issue-20-v2 --split test_combined --variant "$variant" \
+      --prompt-style chat_choice \
       --checkpoint runs/issue-20/$variant-seed-$seed/checkpoint.pt \
-      --output runs/issue-20/$variant-seed-$seed-test_combined.jsonl
+      --output runs/issue-20/$variant-seed-$seed-test_combined-chat_choice.jsonl
   done
 done
 .venv/bin/python experiments/issue-20-content-supervision/compare_state_swaps.py \
-  --base runs/issue-20/base-test_combined.jsonl \
-  --lora-only runs/issue-20/lora_only-seed-{0,1,2}-test_combined.jsonl \
-  --aux runs/issue-20/aux-seed-{0,1,2}-test_combined.jsonl \
-  --output runs/issue-20/state-swap-comparison.json
+  --base runs/issue-20/base-test_combined-chat_choice.jsonl \
+  --lora-only runs/issue-20/lora_only-seed-{0,1,2}-test_combined-chat_choice.jsonl \
+  --aux runs/issue-20/aux-seed-{0,1,2}-test_combined-chat_choice.jsonl \
+  --output runs/issue-20/state-swap-comparison-chat_choice.json
 ```
 
 The comparison averages both directions and surface variants inside each

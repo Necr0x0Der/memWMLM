@@ -53,9 +53,15 @@ def compare(base_path: Path, lora_paths: list[Path], aux_paths: list[Path]) -> d
     expected = set(base)
     if any(set(rows) != expected for rows in loras + auxes):
         raise ValueError("All files must contain identical paired keys and layers")
+    styles = {row.get("prompt_style", "legacy_raw")
+              for file_rows in [base, *loras, *auxes] for row in file_rows.values()}
+    if len(styles) != 1:
+        raise ValueError("Cannot compare different prompt styles")
+    prompt_style = styles.pop()
     layers = sorted({key[-1] for key in expected})
     result = {"base": str(base_path), "lora_only": [str(p) for p in lora_paths],
               "aux": [str(p) for p in aux_paths],
+              "prompt_style": prompt_style,
               "primary_layer_zero_based": max(layers), "layers": {}}
     for layer in layers:
         base_families = family_effects(base, layer)

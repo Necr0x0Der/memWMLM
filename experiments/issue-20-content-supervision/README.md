@@ -94,7 +94,7 @@ Map sentence character offsets to token boundaries with the exact training token
 
 ## Causal state-swap evaluation
 
-The evaluator pairs counterfactual stories with the same last sentence and different final object rooms. It asks the same question about that object after each story and scores the two room names with the model's own answer probabilities. It captures the last story token's hidden vector after blocks at approximately 25%, 50%, 75% and 90% depth, then replaces the corresponding vector in the other story. Both swap directions and a self-state control are recorded.
+The evaluator pairs counterfactual stories with the same last sentence and different final object rooms. The updated default uses Qwen's chat template to ask which room contains the object, lists the two rooms in a fixed order, and scores the one-token answers `A` and `B`. This avoids the different token lengths of room names in the earlier raw-prompt scores. It captures the last story token's hidden vector after blocks at approximately 25%, 50%, 75% and 90% depth, then replaces the corresponding vector in the other story. Both swap directions and a self-state control are recorded. The earlier raw-prompt test has already been inspected; see [RUNBOOK.md](RUNBOOK.md) for the amendment and interpretation limits.
 
 Earlier bAbI experiments already established that a trained writer and reader can carry source information through memory cells after the source is removed. This experiment instead tests whether content supervision improves the causal usefulness of one hidden vector. Transfer into the existing memory interface remains a separate comparison.
 

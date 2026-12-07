@@ -319,3 +319,15 @@ The 2026-12-02 entry for #19 reports the pre-declared success criteria as met. T
 - **Established as a diagnostic:** interference grows with the number of passages in a state (EM about 55 for 1 passage, below 15 for 65 or more, with the gold passage in the read state); routing and the read are separate losses; in this setup the two failure modes of #18 are separable.
 
 **Decision (forward):** do not extend this experiment (more seeds, k > 1, KG keys, other models) and do not use per-node or per-passage delta states as a memory. Follow-ups belong to #18 (trained passage-level writer, index over a position-aligned cell memory) and must state a memory budget in their success criteria.
+
+## 2026-12-07 — Issue #22 (interim): a trained record of a passage is read as a pointer, not as content
+
+Issue: https://github.com/Necr0x0Der/memWMLM/issues/22 (first part of #18: record fidelity with oracle selection, no store, no index). Experiment and tables: `experiments/issue-22-record-fidelity/` (`README.md` with protocol and amendments, `RESULTS.md`). Qwen3-1.7B frozen at read time; ICAE-style writer (LoRA + m memory tokens) → m final hidden states → projector → soft tokens in place of the passage; 1,024 TriviaQA banks-v2 questions; closed-book 16.9, passage in context 70.8.
+
+- Trained on SQuAD (20,000 steps): record EM 20.6 / 26.0 / 44.5 at m = 1 / 4 / 16 (4 / 16 / 64 KB per record), F = 0.07 / 0.17 / 0.51. The proceed threshold (F ≥ 0.6 on all and answerable) is not reached.
+- With the answer swapped in the passage, the reader gives the swapped answer in at most 4.4% of questions.
+- Trained on TriviaQA-train (disjoint from the test): the same as SQuAD (43.1, −1.5 [−4.8, +1.9]).
+- Trained and tested on the same passages: 99.8, but swapped-answer passages still give the original answer (74.4%), never the swapped one. The record then acts as a key to answers in the trained weights.
+- The null and shuffled record controls do not separate reading the content from pointing; the swapped-answer passage does.
+
+**Decision (forward, open):** the next step of #18 (storage test) is not taken. First, writer and reader have to be made to use the record's content; this needs a change of architecture or training protocol, to be discussed in #22 / #18. Single seed; Qwen3-1.7B only; no hyperparameter search.

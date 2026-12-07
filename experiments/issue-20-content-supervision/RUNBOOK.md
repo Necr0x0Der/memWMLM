@@ -120,6 +120,37 @@ would otherwise merge punctuation at the story/question boundary. Use
 never mix prompt styles in a comparison. The separately tokenized `A` and `B`
 answers are each one token with the pinned Qwen3-4B tokenizer.
 
+### Exploratory joint swap after the base run
+
+After the full base `validation` command above has finished, test whether
+patching two story-end states together changes more than patching layer 17
+alone. This uses the already inspected validation result to select zero-based
+layers 17 and 26, so the joint comparison is **exploratory**. The second layer
+is not a learned weight or an average of hidden vectors. Both donor vectors
+are inserted at their original layers in the same forward pass. The script
+reads the existing single-layer JSONL to compare effects on exactly the same
+counterfactual pairs; it also patches both target vectors back as a control.
+
+```bash
+.venv/bin/python experiments/issue-20-content-supervision/evaluate_joint_state_swap.py \
+  --dataset-dir datasets/issue-20-v2 --split validation \
+  --single-results runs/issue-20/base-validation-chat_choice.jsonl \
+  --output runs/issue-20/base-validation-chat_choice-joint-17-26.jsonl
+```
+
+Inspect the neighboring `.summary.json`: compare `mean_joint_effect` with
+`mean_single_17_effect`, compare `joint_new_donor_flips` with
+`single_17_new_donor_flips`, and check that `mean_joint_self_effect` and
+`joint_self_new_donor_flips` stay near zero. A larger mean effect without more
+answer flips is a weaker result. This test only checks whether combining two
+specific intervention points helps on these room questions; it cannot show a
+universal or reusable world representation. If useful, repeat the fixed 17+26
+comparison on `test_names`, `test_compositions` and `test_combined_long` after
+producing their matching base single-layer files. Require transfer across
+unseen names, event compositions and longer stories before claiming a broadly
+usable state. Any final confirmation needs a fresh held-out split because the
+validation and `test_combined` results have already informed this choice.
+
 ## 3. Train matched variants
 
 The loss definitions and matched training schedule remain the same; the Aux

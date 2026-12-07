@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import torch
 
@@ -19,6 +20,7 @@ from compare_state_swaps import compare, paired_bootstrap
 from evaluate_state_swap import (answer_ids, capture_states, default_layers, make_pairs,
                                  encoded_with_boundary, prompt_for, score_margin,
                                  story_prefix_and_question)
+import evaluate_joint_state_swap as joint_swap
 from state_layers import primary_layer
 from train import select_aux_hidden
 
@@ -211,6 +213,28 @@ class ProtocolTests(unittest.TestCase):
                                0, donor[0], "cpu", "chat_choice")
         self.assertAlmostEqual(clean, self_patch, places=5)
         self.assertGreater(swapped, clean)
+
+    def test_joint_patch_changes_answer_and_own_states_reproduce_clean(self):
+        model = TinyCausalModel()
+        tokenizer = ChatTokenizer()
+        options = ("archive", "nursery")
+        donor_ids, donor_pos, _ = story_prefix_and_question(
+            tokenizer, "A.", "key", "chat_choice", options)
+        target_ids, target_pos, _ = story_prefix_and_question(
+            tokenizer, "B.", "key", "chat_choice", options)
+        donor = capture_states(model, donor_ids, donor_pos, [0, 1], "cpu")
+        own = capture_states(model, target_ids, target_pos, [0, 1], "cpu")
+        clean = score_margin(model, tokenizer, "B.", "key", "archive", "nursery", 2,
+                             None, None, "cpu", "chat_choice")
+        with patch.object(joint_swap, "JOINT_LAYERS", (0, 1)):
+            self_patch = joint_swap.score_pair_joint(
+                model, tokenizer, "B.", "key", "archive", "nursery", own, "cpu")
+            swapped = joint_swap.score_pair_joint(
+                model, tokenizer, "B.", "key", "archive", "nursery", donor, "cpu")
+        self.assertAlmostEqual(clean, self_patch["margin"], places=5)
+        self.assertGreater(swapped["margin"], clean)
+        self.assertEqual(len(model.model.layers[0]._forward_hooks), 0)
+        self.assertEqual(len(model.model.layers[1]._forward_hooks), 0)
 
     def test_paired_comparison(self):
         with tempfile.TemporaryDirectory() as temporary:

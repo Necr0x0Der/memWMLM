@@ -209,6 +209,9 @@ datasets/repro/.cache/
 # Synthetic multi-commit datasets — generated locally by generate_datasets.py
 datasets/multicommit-*/
 
+# Issue 20 query-reading dataset — regenerate from the seed in its runbook
+datasets/issue-20-query-reading/
+
 # Visual Studio Code
 #   Visual Studio Code specific template is maintained in a separate VisualStudioCode.gitignore that
 #   can be found at https://github.com/github/gitignore/blob/main/Global/VisualStudioCode.gitignore

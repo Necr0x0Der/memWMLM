@@ -25,8 +25,12 @@ than `in the Room A`.
 
 The generator refuses to overwrite an existing dataset. It writes
 `data.jsonl` and `manifest.json`; the manifest records hashes of the data and
-both the source simulator and this generator. Keep the dataset fixed for the
-model run. The same 200 families are used in both swap directions; 400 story
+both the source simulator and this generator. These generated files are local
+and ignored by Git. Regenerate them after checking out the experiment branch,
+before the model run. The seed `0` and pair count `200` in the command above
+reproduce the same dataset; the evaluator checks the manifest hashes.
+Keep the dataset fixed for the model run. The same 200 families are used in
+both swap directions; 400 story
 directions are **not** 400 independent examples.
 
 For this fixed dataset, the last room named in the story is correct in 145/400
@@ -85,9 +89,10 @@ partial output directory before starting this protocol:
 rm -r runs/issue-20-query-reading/open-200
 ```
 
-The dataset is tracked in this branch; updating the branch supplies the new
-`issue-20-query-reading-v2` data and manifest. Verify the schema in
-`datasets/issue-20-query-reading/manifest.json` before running the model.
+After updating the branch, remove any local dataset generated with the earlier
+schema, then run the generation command above. Verify that
+`datasets/issue-20-query-reading/manifest.json` reports
+`issue-20-query-reading-v2` before running the model.
 
 Run the clean-answer check first. It writes `baseline.json` and does not run
 activation swaps. If the frozen model cannot answer these stories reliably,

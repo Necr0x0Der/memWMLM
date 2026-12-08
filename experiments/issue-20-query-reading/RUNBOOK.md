@@ -94,7 +94,9 @@ If the clean accuracy is adequate, run the full intervention:
 
 The evaluator writes `manifest.json`, captured states under `states/`, and
 per-family scores under `pairs/`. Completed pairs are skipped on rerun after
-manifest verification. `summary.csv` groups positions by distance from the
+manifest verification. A baseline-only directory can be reused by the full
+run; no files need to be deleted between the two commands. Run the summary
+only after all 200 pair files exist. `summary.csv` groups positions by distance from the
 end of the question; inspect the saved token strings before naming a column.
 The run covers 36 blocks, every question token, the final prompt position,
 donor and self conditions, and both directions, so it requires substantial

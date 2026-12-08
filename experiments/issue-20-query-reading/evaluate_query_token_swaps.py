@@ -188,6 +188,28 @@ def atomic_torch(path: Path, value: dict) -> None:
     os.replace(temporary, path)
 
 
+def ensure_run_manifest(path: Path, expected: dict) -> None:
+    """Accept a completed baseline from the old script, never mixed patch data."""
+    if not path.exists():
+        atomic_json(path, expected)
+        return
+    existing = json.loads(path.read_text(encoding="utf-8"))
+    differing = {key for key in existing.keys() | expected.keys()
+                 if existing.get(key) != expected.get(key)}
+    if not differing:
+        return
+    # A previous baseline-only run may have created the manifest before this
+    # tuple/list round-trip fix. The only remaining difference is the script
+    # hash. Updating it is safe only when no intervention output exists.
+    has_patches = any((path.parent / "pairs").glob("*.json")) or any(
+        (path.parent / "states").glob("*.pt"))
+    if differing == {"script_sha256"} and not has_patches:
+        atomic_json(path, expected)
+        return
+    raise ValueError(f"Existing output manifest differs in {sorted(differing)}; "
+                     "use a new output directory if this is another run")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset-dir", type=Path, default=Path("datasets/issue-20-query-reading"))
@@ -233,17 +255,16 @@ def main() -> None:
         "torch_version": torch.__version__, "tokenizer_class": type(tokenizer).__name__,
         "family_ids": [p["key"][0] for p in pairs],
         "prompt_style": PROMPT_STYLE, "question_template": QUESTION_TEMPLATE,
-        "room_labels": ROOM_LABELS,
-        "blocks": len(model.model.layers), "answer_token_ids": choices,
+        "room_labels": list(ROOM_LABELS),
+        "blocks": len(model.model.layers), "answer_token_ids": list(choices),
         "positions": "all tokens overlapping question text, plus final prompt token",
         "interventions": "one position at one block per forward pass, donor and self, both directions",
     }
     manifest_out = args.output_dir / "manifest.json"
-    if manifest_out.exists():
-        if json.loads(manifest_out.read_text(encoding="utf-8")) != run_manifest:
-            parser.error("Existing output manifest differs from this run")
-    else:
-        atomic_json(manifest_out, run_manifest)
+    try:
+        ensure_run_manifest(manifest_out, run_manifest)
+    except ValueError as error:
+        parser.error(str(error))
     if args.baseline_only:
         rows = []
         for pair in pairs:

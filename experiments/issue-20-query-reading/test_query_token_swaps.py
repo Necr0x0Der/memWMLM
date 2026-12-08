@@ -12,7 +12,7 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from evaluate_query_token_swaps import (build_example, candidate_ids, capture,
-                                        evaluate_direction, score)
+                                        ensure_run_manifest, evaluate_direction, score)
 from generate_letter_rooms import generate
 from summarize_query_token_swaps import summarize
 
@@ -59,6 +59,22 @@ class TinyModel(torch.nn.Module):
 
 
 class QueryTokenSwapTests(unittest.TestCase):
+    def test_baseline_manifest_can_resume_without_mixing_patch_runs(self):
+        expected = {"script_sha256": "new", "room_labels": ["Room A", "Room B", "Room C"],
+                    "answer_token_ids": [32, 33, 34], "pairs": 200}
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "manifest.json"
+            path.write_text(json.dumps({**expected, "script_sha256": "old"}))
+            (path.parent / "baseline.json").write_text("{}")
+            ensure_run_manifest(path, expected)
+            self.assertEqual(json.loads(path.read_text()), expected)
+            ensure_run_manifest(path, expected)
+            (path.parent / "states").mkdir()
+            (path.parent / "states" / "0000.pt").write_bytes(b"patch")
+            path.write_text(json.dumps({**expected, "script_sha256": "old"}))
+            with self.assertRaisesRegex(ValueError, "script_sha256"):
+                ensure_run_manifest(path, expected)
+
     def test_all_question_tokens_are_selected_with_same_question_ids(self):
         tokenizer = CharChatTokenizer()
         a = build_example(tokenizer, "X is in Room A.", "key")

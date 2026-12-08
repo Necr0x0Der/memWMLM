@@ -15,7 +15,11 @@ def summarize(output_dir: Path, bootstrap_draws: int = 2000) -> list[dict]:
     manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
     paths = sorted((output_dir / "pairs").glob("*.json"))
     if len(paths) != manifest["pairs"]:
-        raise ValueError(f"Expected {manifest['pairs']} completed pairs, found {len(paths)}")
+        raise ValueError(
+            f"Expected {manifest['pairs']} completed pairs, found {len(paths)}. "
+            "Run evaluate_query_token_swaps.py without --baseline-only and "
+            "wait for it to finish before summarizing."
+        )
     # Each family contributes one mean of its two swap directions to a cell.
     cells: dict[tuple, dict[str, list[tuple[float, float, bool, bool]]]] = defaultdict(
         lambda: defaultdict(list)

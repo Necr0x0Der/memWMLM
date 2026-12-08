@@ -1,5 +1,5 @@
 {
-  "schema_version": "issue-20-query-reading-v1",
+  "schema_version": "issue-20-query-reading-v2",
   "seed": 0,
   "pairs": 200,
   "rows": 400,
@@ -9,8 +9,8 @@
     "Room C"
   ],
   "source_generator_sha256": "9bcf32c4375adfead378c05038d4adf6de0f62a9aec492ce08d17d53c71f14af",
-  "generator_sha256": "361429f7ffebb7502ea683c3fffbcb360f686b81ce4e1829cc5bb3256d73cb8e",
-  "data_sha256": "e3e1a3b159b9676c2635c406882c9473a4f7e601a9d8a2fb8f70c96616650397",
+  "generator_sha256": "5fa7053b6178ebae74e393fb5ed5ed4f53535834e0164aa504165dc5630d218d",
+  "data_sha256": "dd2f34afb9bb12876b8e86d47762d2367c6896282b1fee294fcab58b9565d6ec",
   "split": "validation",
   "composition": "actor_detour_transfer"
 }

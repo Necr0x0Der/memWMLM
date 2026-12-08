@@ -6,13 +6,14 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import random
 import re
 from pathlib import Path
 
 ISSUE20_GENERATOR = (Path(__file__).resolve().parents[1]
                      / "issue-20-content-supervision" / "generate_dataset.py")
 ROOM_LABELS = ("Room A", "Room B", "Room C")
-SCHEMA = "issue-20-query-reading-v1"
+SCHEMA = "issue-20-query-reading-v2"
 
 
 def sha256(path: Path) -> str:
@@ -43,9 +44,41 @@ def load_source_generator():
 def generate(pairs: int, seed: int) -> list[dict]:
     generator = load_source_generator()
     records = []
+    original_events = generator.generate_member_events
     for family_index in range(pairs):
-        family = generator.family_records(seed, "validation", family_index,
-                                          9, 15, 1, 1)
+        # Inspect the simulator's paired target rooms before rendering. Then
+        # add the same unrelated movement sequence to both members. The giver
+        # no longer holds the queried object after the transfer, so these
+        # movements change the last-mentioned rooms without changing its room.
+        preliminary = generator.family_records(seed, "validation", family_index,
+                                               9, 15, 1, 1)
+        target_rooms = [record["steps"][-1]["event_debug"]["room"]
+                        for record in preliminary]
+        other_room = next(room for room in generator.ROOMS
+                          if room not in target_rooms)
+        postlude_rng = random.Random(int(generator.digest(
+            [SCHEMA, seed, family_index, "postlude"]), 16))
+        destinations = [other_room]
+        for _ in range(postlude_rng.choice((1, 2, 3))):
+            destinations.append(postlude_rng.choice([
+                room for room in generator.ROOMS if room != destinations[-1]
+            ]))
+
+        def events_with_postlude(rng, composition, target_room, desired_length, roles):
+            events = original_events(rng, composition, target_room,
+                                     desired_length, roles)
+            current_room = target_room
+            for destination in destinations:
+                events.append(generator.move(roles[0], current_room, destination))
+                current_room = destination
+            return events
+
+        generator.generate_member_events = events_with_postlude
+        try:
+            family = generator.family_records(seed, "validation", family_index,
+                                              9, 15, 1, 1)
+        finally:
+            generator.generate_member_events = original_events
         if len(family) != 2 or family[0]["steps"][-1]["sentence"] != family[1]["steps"][-1]["sentence"]:
             raise ValueError(f"Invalid counterfactual family {family_index}")
         for record in family:

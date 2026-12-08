@@ -18,13 +18,34 @@ import torch
 ISSUE20_DIR = Path(__file__).resolve().parents[1] / "issue-20-content-supervision"
 sys.path.insert(0, str(ISSUE20_DIR))
 
-from evaluate_state_swap import load_model, make_pairs
+from evaluate_state_swap import (load_model, make_pairs as source_make_pairs,
+                                 room_for_object)
 from run_training import MODEL, REVISION, sha256
 from generate_letter_rooms import SCHEMA, ROOM_LABELS, ISSUE20_GENERATOR
 
 
 QUESTION_TEMPLATE = "Which room is the {object} in now?"
 PROMPT_STYLE = "open_room_letter"
+
+
+def make_pairs(records: list[dict]) -> list[dict]:
+    """Select the transferred object, even when unrelated moves follow it."""
+    pairs = source_make_pairs(records)
+    for pair in pairs:
+        names = []
+        rooms = []
+        for record in (pair["a"], pair["b"]):
+            transfer = next(step for step in reversed(record["steps"])
+                            if step["event_slot"]["type"] == "give")
+            object_ref = transfer["event_slot"]["fields"]["object"]["value_ref"]
+            entity_by_ref = {entity["ref"]: entity for entity in record["entities"]}
+            names.append(entity_by_ref[object_ref]["surface"])
+            room_ref = room_for_object(record, object_ref)
+            rooms.append(entity_by_ref[room_ref]["surface"])
+        if names[0] != names[1] or rooms[0] == rooms[1]:
+            raise ValueError(f"Invalid transferred-object pair {pair['key']}")
+        pair.update(object=names[0], a_room=rooms[0], b_room=rooms[1])
+    return pairs
 
 
 @dataclass(frozen=True)

@@ -9,8 +9,12 @@ does not yet test source-free memory.
 The local generator reuses the event simulator and counterfactual family
 construction from issue #20. It creates 200 pairs, with three rooms named
 `Room A`, `Room B`, and `Room C`. Their assignment to the simulator's three
-rooms varies between families. Both stories in a pair have the same object
-name and final sentence but different final rooms for the queried object.
+rooms varies between families. After the object is transferred, the giver
+walks through 2–4 rooms; the giver no longer holds the queried object. This
+postlude is shared by the two stories in a pair, so the final sentence is the
+same while the transferred object's final room still differs. The evaluator
+selects that transferred object from the `give` event, not from the last
+unrelated movement.
 All room names in the rendered story use the natural form `in Room A` rather
 than `in the Room A`.
 
@@ -24,6 +28,11 @@ The generator refuses to overwrite an existing dataset. It writes
 both the source simulator and this generator. Keep the dataset fixed for the
 model run. The same 200 families are used in both swap directions; 400 story
 directions are **not** 400 independent examples.
+
+For this fixed dataset, the last room named in the story is correct in 145/400
+directions; choosing the second through fifth most recently named room gives
+114/400, 158/400, 183/400, and 147/400. These checks reduce simple recency
+shortcuts but do not guarantee that the model uses a general world state.
 
 ## Prompt and score
 
@@ -68,6 +77,17 @@ the target story is read again downstream; a strong effect shows where a state
 can causally control the answer, not the unique layer where it was computed.
 
 ## GPU run
+
+After stopping any run made with the earlier dataset schema, discard its
+partial output directory before starting this protocol:
+
+```bash
+rm -r runs/issue-20-query-reading/open-200
+```
+
+The dataset is tracked in this branch; updating the branch supplies the new
+`issue-20-query-reading-v2` data and manifest. Verify the schema in
+`datasets/issue-20-query-reading/manifest.json` before running the model.
 
 Run the clean-answer check first. It writes `baseline.json` and does not run
 activation swaps. If the frozen model cannot answer these stories reliably,

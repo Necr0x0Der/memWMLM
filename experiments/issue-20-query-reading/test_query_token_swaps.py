@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -12,7 +13,8 @@ import torch
 
 sys.path.insert(0, str(Path(__file__).parent))
 from evaluate_query_token_swaps import (build_example, candidate_ids, capture,
-                                        ensure_run_manifest, evaluate_direction, score)
+                                        ensure_run_manifest, evaluate_direction,
+                                        make_pairs, score)
 from generate_letter_rooms import generate
 from summarize_query_token_swaps import summarize
 
@@ -88,12 +90,26 @@ class QueryTokenSwapTests(unittest.TestCase):
         self.assertNotIn("B:", "".join(map(chr, a.ids)))
 
     def test_generated_rooms_are_lettered_and_paired(self):
-        records = generate(2, 0)
-        self.assertEqual(len(records), 4)
-        for a, b in (records[:2], records[2:]):
+        records = generate(40, 0)
+        self.assertEqual(len(records), 80)
+        last_room_correct = 0
+        for pair in make_pairs(records):
+            a, b = pair["a"], pair["b"]
             self.assertEqual(a["steps"][-1]["sentence"], b["steps"][-1]["sentence"])
+            transfer = next(step for step in reversed(a["steps"])
+                            if step["event_slot"]["type"] == "give")
+            transferred_ref = transfer["event_slot"]["fields"]["object"]["value_ref"]
+            transferred_name = next(entity["surface"] for entity in a["entities"]
+                                    if entity["ref"] == transferred_ref)
+            self.assertEqual(pair["object"], transferred_name)
             self.assertTrue(all(entity["surface"] in {"Room A", "Room B", "Room C"}
                                 for entity in a["entities"] if entity["kind"] == "room"))
+            last_mentions = [re.findall(r"Room [ABC]", record["text"])[-1]
+                             for record in (a, b)]
+            self.assertEqual(last_mentions[0], last_mentions[1])
+            last_room_correct += last_mentions[0] == pair["a_room"]
+            last_room_correct += last_mentions[1] == pair["b_room"]
+        self.assertLess(last_room_correct, 60)
 
     def test_donor_patch_changes_answer_and_self_patch_is_null(self):
         tokenizer = CharChatTokenizer()

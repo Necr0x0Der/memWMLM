@@ -1,0 +1,108 @@
+# Issue #20 follow-up: reading room information without answer options
+
+This experiment tests where a frozen Qwen3-4B uses information from a story
+while answering a room question. The story stays in context. The experiment
+does not yet test source-free memory.
+
+## Dataset
+
+The local generator reuses the event simulator and counterfactual family
+construction from issue #20. It creates 200 pairs, with three rooms named
+`Room A`, `Room B`, and `Room C`. Their assignment to the simulator's three
+rooms varies between families. Both stories in a pair have the same object
+name and final sentence but different final rooms for the queried object.
+All room names in the rendered story use the natural form `in Room A` rather
+than `in the Room A`.
+
+```bash
+.venv/bin/python experiments/issue-20-query-reading/generate_letter_rooms.py \
+  --output-dir datasets/issue-20-query-reading --pairs 200 --seed 0
+```
+
+The generator refuses to overwrite an existing dataset. It writes
+`data.jsonl` and `manifest.json`; the manifest records hashes of the data and
+both the source simulator and this generator. Keep the dataset fixed for the
+model run. The same 200 families are used in both swap directions; 400 story
+directions are **not** 400 independent examples.
+
+## Prompt and score
+
+Frozen Qwen3-4B uses its chat template with thinking disabled. The model sees
+the story and a question **without listed rooms or answer options**:
+
+```text
+Story:
+{story}
+
+Question: Which room is the {object} in now?
+Answer with the room letter only.
+```
+
+`A`, `B`, and `C` are three distinct single tokens in the pinned Qwen
+tokenizer. Score their next-token log probabilities at the final prompt
+position. The clean answer is correct only when the true room letter is the
+highest-scoring of the three. For a counterfactual pair, the causal margin is
+the target room's log probability minus the donor room's log probability.
+The third room remains a possible answer: a donor-answer flip requires the
+donor letter to be top-scoring, not just to beat the target letter.
+
+This constrained one-token score should be interpreted as room-letter choice,
+not free-form generation accuracy. Inspect clean accuracy before drawing
+conclusions from activation swaps.
+
+## Hidden states and swaps
+
+Capture the output of every transformer block at every token overlapping
+`Which room is the {object} in now?`, plus the final prompt token immediately
+before the first answer token. The latter sees the whole question and output
+instruction but no answer options. For each block and position, patch just
+one donor-history hidden vector into the target-history run. Repeat in both
+directions and with a self-state patch at the same location.
+
+The main donor shift is the target-minus-donor margin under the self patch
+minus the margin under the donor patch. A positive shift means movement toward
+the donor room. The summary averages two directions within a family before
+bootstrapping families. Report clean three-way accuracy, donor-answer flips,
+and the self-patch control. A single-vector patch can have little effect if
+the target story is read again downstream; a strong effect shows where a state
+can causally control the answer, not the unique layer where it was computed.
+
+## GPU run
+
+Run the clean-answer check first. It writes `baseline.json` and does not run
+activation swaps. If the frozen model cannot answer these stories reliably,
+interpretation of its internal answer mechanism is weak.
+
+```bash
+.venv/bin/python experiments/issue-20-query-reading/evaluate_query_token_swaps.py \
+  --dataset-dir datasets/issue-20-query-reading \
+  --pairs 200 --output-dir runs/issue-20-query-reading/open-200 \
+  --patch-batch-size 8 --baseline-only
+```
+
+If the clean accuracy is adequate, run the full intervention:
+
+```bash
+.venv/bin/python experiments/issue-20-query-reading/evaluate_query_token_swaps.py \
+  --dataset-dir datasets/issue-20-query-reading \
+  --pairs 200 --output-dir runs/issue-20-query-reading/open-200 \
+  --patch-batch-size 8
+
+.venv/bin/python experiments/issue-20-query-reading/summarize_query_token_swaps.py \
+  --output-dir runs/issue-20-query-reading/open-200
+```
+
+The evaluator writes `manifest.json`, captured states under `states/`, and
+per-family scores under `pairs/`. Completed pairs are skipped on rerun after
+manifest verification. `summary.csv` groups positions by distance from the
+end of the question; inspect the saved token strings before naming a column.
+The run covers 36 blocks, every question token, the final prompt position,
+donor and self conditions, and both directions, so it requires substantial
+GPU time. Reduce `--patch-batch-size` if memory is tight.
+
+CPU protocol checks:
+
+```bash
+.venv/bin/python -m unittest discover \
+  -s experiments/issue-20-query-reading -p 'test_*.py' -v
+```

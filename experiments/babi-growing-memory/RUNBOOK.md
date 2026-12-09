@@ -195,6 +195,23 @@ remain in `train.jsonl`, so use the latest occurrence of a step when plotting.
 
 ## 9. Evaluate on validation, then test
 
+To diagnose fit on the training data, evaluate 32 training episodes. This uses
+the same generation and control conditions as validation/test evaluation.
+`--limit` counts complete histories; each can contain several questions. Use
+`--limit 0` to evaluate the entire training split. Report these scores as training
+accuracy. The evaluation pass keeps model weights fixed.
+
+```bash
+.venv/bin/python experiments/babi-growing-memory/run.py evaluate \
+  --checkpoint runs/babi-growing-memory/qa1-seed42/best.pt \
+  --data-dir runs/babi-growing-memory/data-qa1-seed42 \
+  --split train --limit 32 \
+  --output runs/babi-growing-memory/qa1-seed42-train32 \
+  --device cuda
+```
+
+Evaluate a validation subset with the following command.
+
 ```bash
 .venv/bin/python experiments/babi-growing-memory/run.py evaluate \
   --checkpoint runs/babi-growing-memory/qa1-seed42/best.pt \

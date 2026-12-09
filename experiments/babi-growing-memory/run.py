@@ -267,7 +267,7 @@ def main():
             command.add_argument("--resume", type=Path)
         else:
             command.add_argument("--checkpoint", type=Path, required=True)
-            command.add_argument("--split", choices=("validation", "test"), default="validation")
+            command.add_argument("--split", choices=("train", "validation", "test"), default="validation")
             command.add_argument("--limit", type=int, default=0, help="0 evaluates the entire split")
     args = parser.parse_args()
     if args.command == "evaluate" and args.limit < 0:

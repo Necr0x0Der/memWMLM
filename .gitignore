@@ -212,6 +212,9 @@ datasets/multicommit-*/
 # Issue 20 query-reading dataset — regenerate from the seed in its runbook
 datasets/issue-20-query-reading/
 
+# Compact-memory candidate stories — deterministic, generated locally
+datasets/issue-20-compact-memory-candidates/
+
 # Visual Studio Code
 #   Visual Studio Code specific template is maintained in a separate VisualStudioCode.gitignore that
 #   can be found at https://github.com/github/gitignore/blob/main/Global/VisualStudioCode.gitignore

@@ -156,11 +156,27 @@ class QueryTokenSwapTests(unittest.TestCase):
                 },
             }))
             result = summarize(root, bootstrap_draws=100)
+            both_clean = summarize(root, bootstrap_draws=100, subset="both_clean")
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0]["families"], 1)
         self.assertEqual(result[0]["mean_donor_shift_vs_self"], 2.5)
         self.assertEqual(result[0]["mean_abs_self_shift"], 0.5)
         self.assertEqual(result[0]["new_donor_answer_flips"], 2)
+        self.assertEqual(both_clean[0]["mean_donor_shift_vs_self"], 2.5)
+
+    def test_both_clean_excludes_pairs_with_one_wrong_baseline(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "pairs").mkdir()
+            (root / "manifest.json").write_text(json.dumps({"pairs": 1}))
+            (root / "pairs" / "0000-family.json").write_text(json.dumps({
+                "family_id": "family", "directions": {
+                    "a_to_b": {"clean_correct": True, "rows": []},
+                    "b_to_a": {"clean_correct": False, "rows": []},
+                },
+            }))
+            with self.assertRaisesRegex(ValueError, "No results in the both_clean subset"):
+                summarize(root, subset="both_clean")
 
 
 if __name__ == "__main__":

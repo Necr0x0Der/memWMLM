@@ -11,7 +11,10 @@ from pathlib import Path
 import numpy as np
 
 
-def summarize(output_dir: Path, bootstrap_draws: int = 2000) -> list[dict]:
+def summarize(output_dir: Path, bootstrap_draws: int = 2000,
+              subset: str = "all") -> list[dict]:
+    if subset not in ("all", "both_clean"):
+        raise ValueError(f"Unknown subset: {subset}")
     manifest = json.loads((output_dir / "manifest.json").read_text(encoding="utf-8"))
     paths = sorted((output_dir / "pairs").glob("*.json"))
     if len(paths) != manifest["pairs"]:
@@ -26,6 +29,10 @@ def summarize(output_dir: Path, bootstrap_draws: int = 2000) -> list[dict]:
     )
     for path in paths:
         pair = json.loads(path.read_text(encoding="utf-8"))
+        if subset == "both_clean" and not all(
+            direction["clean_correct"] for direction in pair["directions"].values()
+        ):
+            continue
         family = pair["family_id"]
         for direction in pair["directions"].values():
             by_point = defaultdict(dict)
@@ -44,6 +51,8 @@ def summarize(output_dir: Path, bootstrap_draws: int = 2000) -> list[dict]:
                     own["target_minus_donor"] - donor["target_minus_donor"],
                     abs(own["effect"]), clean, flipped,
                 ))
+    if not cells:
+        raise ValueError(f"No results in the {subset} subset")
     rng = np.random.default_rng(202620)
     rows = []
     for (layer, position_type, from_end), family_map in sorted(
@@ -85,11 +94,14 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path,
                         default=Path("runs/issue-20-query-reading/open-200"))
     parser.add_argument("--bootstrap-draws", type=int, default=2000)
+    parser.add_argument("--subset", choices=("all", "both_clean"), default="all")
     args = parser.parse_args()
     if args.bootstrap_draws < 0:
         parser.error("--bootstrap-draws must be nonnegative")
-    rows = summarize(args.output_dir, args.bootstrap_draws)
-    output = args.output_dir / "summary.csv"
+    rows = summarize(args.output_dir, args.bootstrap_draws, args.subset)
+    output = args.output_dir / (
+        "summary-both-clean.csv" if args.subset == "both_clean" else "summary.csv"
+    )
     with output.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
         writer.writeheader()

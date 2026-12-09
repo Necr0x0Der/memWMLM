@@ -103,6 +103,15 @@ and the self-patch control. A single-vector patch can have little effect if
 the target story is read again downstream; a strong effect shows where a state
 can causally control the answer, not the unique layer where it was computed.
 
+For interpretation, also restrict to families where the clean model answers
+**both** counterfactual stories correctly. This ensures both the target and
+the donor have a correct baseline answer. In the 200-pair run, 276/400 clean
+directions are correct (69%), but only 93/200 families have both directions
+correct. Use these 93 families as the primary conditional swap analysis and
+retain the all-family summary for comparison. This subset is selected by
+observed clean performance, so it describes model behavior on solvable cases,
+not performance over the full dataset.
+
 ## GPU run
 
 After stopping any run made with the earlier dataset schema, discard its
@@ -138,6 +147,9 @@ If the clean accuracy is adequate, run the full intervention:
 
 .venv/bin/python experiments/issue-20-query-reading/summarize_query_token_swaps.py \
   --output-dir runs/issue-20-query-reading/open-200
+
+.venv/bin/python experiments/issue-20-query-reading/summarize_query_token_swaps.py \
+  --output-dir runs/issue-20-query-reading/open-200 --subset both_clean
 ```
 
 The evaluator writes `manifest.json`, captured states under `states/`, and
@@ -146,6 +158,10 @@ manifest verification. A baseline-only directory can be reused by the full
 run; no files need to be deleted between the two commands. Run the summary
 only after all 200 pair files exist. `summary.csv` groups positions by distance from the
 end of the question; inspect the saved token strings before naming a column.
+`summary-both-clean.csv` has the same columns for the 93 families with both
+clean answers correct. Bootstrap intervals are pointwise across many
+layer-position cells; do not identify a unique first computation layer from
+their uncorrected bounds alone.
 The run covers 36 blocks, every question token, the final prompt position,
 donor and self conditions, and both directions, so it requires substantial
 GPU time. Reduce `--patch-batch-size` if memory is tight.

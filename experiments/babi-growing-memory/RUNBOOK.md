@@ -6,21 +6,22 @@ Data download, preparation, QA1 training, resume and evaluation are runnable.
 The experiment protocol and planned controls are recorded in [README.md](README.md).
 
 Run the commands below from the repository root on branch
-`experiment/babi-growing-memory`. Data preparation uses the Python standard
+`experiment/babi-growing-memory`, using the existing `.venv/bin/python`.
+Data preparation uses the Python standard
 library. Python 3.12+ supports the archive extraction filter used by the existing
 downloader. Network access is needed for the initial download.
 
 ```bash
 git branch --show-current
-python3 --version
+.venv/bin/python --version
 ```
 
 ## 1. Check episode preparation
 
 ```bash
-python3 -m unittest discover \
+.venv/bin/python -m unittest discover \
   -s experiments/babi-growing-memory -p 'test_prepare.py' -v
-python3 experiments/babi-growing-memory/prepare.py --help
+.venv/bin/python experiments/babi-growing-memory/prepare.py --help
 ```
 
 Expected result is four passing tests. They check question boundaries, mapping
@@ -30,7 +31,7 @@ and protection against overwriting prepared datasets.
 ## 2. Obtain original bAbI data
 
 ```bash
-python3 scripts/download_babi.py --output-dir artifacts/babi
+.venv/bin/python scripts/download_babi.py --output-dir artifacts/babi
 ```
 
 Use the English 10k directory
@@ -42,7 +43,7 @@ requested task files.
 ## 3. Prepare the first QA1 experiment
 
 ```bash
-python3 experiments/babi-growing-memory/prepare.py \
+.venv/bin/python experiments/babi-growing-memory/prepare.py \
   --data-dir artifacts/babi/tasks_1-20_v1-2/en-10k \
   --output-dir runs/babi-growing-memory/data-qa1-seed42 \
   --tasks 1 \
@@ -63,7 +64,7 @@ verify it with the next step. For changed settings, choose another directory.
 ## 4. Verify prepared artifacts and inspect one training episode
 
 ```bash
-python3 - <<'PY'
+.venv/bin/python - <<'PY'
 import hashlib
 import json
 from pathlib import Path
@@ -108,7 +109,7 @@ application pass after writing, with memory as the source-information channel.
 ## 5. Prepare additional tasks
 
 ```bash
-python3 experiments/babi-growing-memory/prepare.py \
+.venv/bin/python experiments/babi-growing-memory/prepare.py \
   --data-dir artifacts/babi/tasks_1-20_v1-2/en-10k \
   --output-dir runs/babi-growing-memory/data-five-tasks-seed42 \
   --tasks 1 2 3 11 14 \
@@ -122,38 +123,25 @@ Keep the dataset manifest with every model run.
 
 ## 6. Set up the GPU environment
 
-From the repository root, create a virtual environment and activate it. An
-existing environment with CUDA-enabled PyTorch can also be activated here.
+Use the existing `.venv` in the repository root. Invoke its interpreter
+explicitly for installation, tests, training and evaluation.
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -c 'import sys; print(sys.executable)'
-python -m pip install --upgrade pip
-python -m pip install -e .
-python -c 'import torch; print(torch.__version__); print(torch.cuda.is_available()); print(torch.cuda.is_bf16_supported())'
-python -m unittest discover -s experiments/babi-growing-memory -p 'test_*.py' -v
+.venv/bin/python -c 'import sys; print(sys.executable)'
+.venv/bin/python -m pip install -e .
+.venv/bin/python -c 'import torch; print(torch.__version__); print(torch.cuda.is_available()); print(torch.cuda.is_bf16_supported())'
+.venv/bin/python -m unittest discover -s experiments/babi-growing-memory -p 'test_*.py' -v
 ```
 
-The printed executable should point inside this repository's `.venv`. Keep the
-environment active for the training and evaluation commands below. In each new
-shell, run `source .venv/bin/activate` from the repository root.
-
-If `python3 -m venv .venv` fails because `venv` or `ensurepip` is unavailable,
-on Ubuntu/Debian install the matching Python venv package, then repeat setup.
-For the system Python, the command is:
+If this existing environment lacks pip, install it into the same environment,
+then repeat the project installation command.
 
 ```bash
-sudo apt-get update
-sudo apt-get install python3-venv
+.venv/bin/python -m ensurepip --upgrade
 ```
 
-`No module named pip` or `No module named torch` with `/usr/bin/python3` means
-the system interpreter is being used without the required packages. Check the
-active executable above. The project installation installs PyTorch as a
-dependency. Confirm CUDA availability before running training. If it is false,
-inspect `nvidia-smi` and the installed PyTorch build to select a driver-compatible
-CUDA installation for that machine.
+Confirm CUDA availability before running training. If it is false, inspect
+`nvidia-smi` and the installed PyTorch build for driver compatibility.
 
 The model tests construct tiny random Qwen instances locally and run on CPU.
 The default pilot uses bf16 for Qwen. If bf16 is unsupported, copy `qa1.json`
@@ -164,7 +152,7 @@ For an offline machine, set `model` to the local pretrained model directory.
 ## 7. Train the QA1 pilot
 
 ```bash
-python experiments/babi-growing-memory/run.py train \
+.venv/bin/python experiments/babi-growing-memory/run.py train \
   --config experiments/babi-growing-memory/qa1.json \
   --data-dir runs/babi-growing-memory/data-qa1-seed42 \
   --output runs/babi-growing-memory/qa1-seed42 \
@@ -193,7 +181,7 @@ output directory. Use the original config and a new directory for the pilot.
 ## 8. Resume an interrupted run
 
 ```bash
-python experiments/babi-growing-memory/run.py train \
+.venv/bin/python experiments/babi-growing-memory/run.py train \
   --resume runs/babi-growing-memory/qa1-seed42/last.pt \
   --data-dir runs/babi-growing-memory/data-qa1-seed42 \
   --output runs/babi-growing-memory/qa1-seed42 \
@@ -208,7 +196,7 @@ remain in `train.jsonl`, so use the latest occurrence of a step when plotting.
 ## 9. Evaluate on validation, then test
 
 ```bash
-python experiments/babi-growing-memory/run.py evaluate \
+.venv/bin/python experiments/babi-growing-memory/run.py evaluate \
   --checkpoint runs/babi-growing-memory/qa1-seed42/best.pt \
   --data-dir runs/babi-growing-memory/data-qa1-seed42 \
   --split validation --limit 20 \
@@ -220,7 +208,7 @@ After selecting the model/configuration on validation, run the full official tes
 split. The default limit of 0 evaluates every episode.
 
 ```bash
-python experiments/babi-growing-memory/run.py evaluate \
+.venv/bin/python experiments/babi-growing-memory/run.py evaluate \
   --checkpoint runs/babi-growing-memory/qa1-seed42/best.pt \
   --data-dir runs/babi-growing-memory/data-qa1-seed42 \
   --split test \

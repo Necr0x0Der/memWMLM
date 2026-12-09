@@ -229,6 +229,67 @@ are reported when no donor exists. Full-context comparisons use the frozen
 backbone with the source prefix visible at that question. Memory conditions
 start each answer with only its question prompt and the stored vectors.
 
+## 10. Run with Qwen3-4B
+
+Create a separate configuration using the same prepared QA1 data. Run from the
+repository root. The command creates `qa1-4b.json`; if that file already exists,
+inspect and use it or choose a new config filename.
+
+```bash
+.venv/bin/python - <<'PY'
+import json
+from pathlib import Path
+
+folder = Path("experiments/babi-growing-memory")
+config = json.loads((folder / "qa1.json").read_text())
+config["model"] = "Qwen/Qwen3-4B"
+with (folder / "qa1-4b.json").open("x") as stream:
+    json.dump(config, stream, indent=2)
+    stream.write("\n")
+PY
+```
+
+Train a fresh memory interface for the 4B backbone. The different hidden size
+requires its own writer and reader parameters. GPU memory demand is higher than
+for 1.7B. The initial comparison uses the same training settings and seed.
+
+```bash
+.venv/bin/python experiments/babi-growing-memory/run.py train \
+  --config experiments/babi-growing-memory/qa1-4b.json \
+  --data-dir runs/babi-growing-memory/data-qa1-seed42 \
+  --output runs/babi-growing-memory/qa1-4b-seed42 \
+  --device cuda
+```
+
+Resume this run using its own checkpoint and original output directory.
+
+```bash
+.venv/bin/python experiments/babi-growing-memory/run.py train \
+  --resume runs/babi-growing-memory/qa1-4b-seed42/last.pt \
+  --data-dir runs/babi-growing-memory/data-qa1-seed42 \
+  --output runs/babi-growing-memory/qa1-4b-seed42 \
+  --device cuda
+```
+
+Evaluation loads the model name, revision and architecture from the checkpoint.
+First check validation, then evaluate the selected configuration on test.
+
+```bash
+.venv/bin/python experiments/babi-growing-memory/run.py evaluate \
+  --checkpoint runs/babi-growing-memory/qa1-4b-seed42/best.pt \
+  --data-dir runs/babi-growing-memory/data-qa1-seed42 \
+  --split validation --limit 20 \
+  --output runs/babi-growing-memory/qa1-4b-seed42-validation20 \
+  --device cuda
+
+.venv/bin/python experiments/babi-growing-memory/run.py evaluate \
+  --checkpoint runs/babi-growing-memory/qa1-4b-seed42/best.pt \
+  --data-dir runs/babi-growing-memory/data-qa1-seed42 \
+  --split test \
+  --output runs/babi-growing-memory/qa1-4b-seed42-test \
+  --device cuda
+```
+
 ## Further implementation queue
 
 | Stage | Required entry point and verification |

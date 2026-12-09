@@ -122,14 +122,38 @@ Keep the dataset manifest with every model run.
 
 ## 6. Set up the GPU environment
 
-Use a CUDA-enabled PyTorch installation appropriate for the GPU machine. From
-the repository root, activate that environment and install the project.
+From the repository root, create a virtual environment and activate it. An
+existing environment with CUDA-enabled PyTorch can also be activated here.
 
 ```bash
+python3 -m venv .venv
+source .venv/bin/activate
+python -c 'import sys; print(sys.executable)'
+python -m pip install --upgrade pip
 python -m pip install -e .
 python -c 'import torch; print(torch.__version__); print(torch.cuda.is_available()); print(torch.cuda.is_bf16_supported())'
 python -m unittest discover -s experiments/babi-growing-memory -p 'test_*.py' -v
 ```
+
+The printed executable should point inside this repository's `.venv`. Keep the
+environment active for the training and evaluation commands below. In each new
+shell, run `source .venv/bin/activate` from the repository root.
+
+If `python3 -m venv .venv` fails because `venv` or `ensurepip` is unavailable,
+on Ubuntu/Debian install the matching Python venv package, then repeat setup.
+For the system Python, the command is:
+
+```bash
+sudo apt-get update
+sudo apt-get install python3-venv
+```
+
+`No module named pip` or `No module named torch` with `/usr/bin/python3` means
+the system interpreter is being used without the required packages. Check the
+active executable above. The project installation installs PyTorch as a
+dependency. Confirm CUDA availability before running training. If it is false,
+inspect `nvidia-smi` and the installed PyTorch build to select a driver-compatible
+CUDA installation for that machine.
 
 The model tests construct tiny random Qwen instances locally and run on CPU.
 The default pilot uses bf16 for Qwen. If bf16 is unsupported, copy `qa1.json`

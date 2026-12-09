@@ -2,9 +2,8 @@
 
 ## Available steps
 
-Data download, episode preparation and protocol checks are runnable. Training
-and model evaluation are pending implementation. The experiment protocol and
-planned controls are recorded in [README.md](README.md).
+Data download, preparation, QA1 training, resume and evaluation are runnable.
+The experiment protocol and planned controls are recorded in [README.md](README.md).
 
 Run the commands below from the repository root on branch
 `experiment/babi-growing-memory`. Data preparation uses the Python standard
@@ -20,7 +19,7 @@ python3 --version
 
 ```bash
 python3 -m unittest discover \
-  -s experiments/babi-growing-memory -p 'test_*.py' -v
+  -s experiments/babi-growing-memory -p 'test_prepare.py' -v
 python3 experiments/babi-growing-memory/prepare.py --help
 ```
 
@@ -121,26 +120,119 @@ To inspect this preparation, change `root` in step 4 to the new output path.
 Each episode carries a `task` field for per-task training and reporting.
 Keep the dataset manifest with every model run.
 
-## Training and evaluation implementation queue
+## 6. Set up the GPU environment
+
+Use a CUDA-enabled PyTorch installation appropriate for the GPU machine. From
+the repository root, activate that environment and install the project.
+
+```bash
+python -m pip install -e .
+python -c 'import torch; print(torch.__version__); print(torch.cuda.is_available()); print(torch.cuda.is_bf16_supported())'
+python -m unittest discover -s experiments/babi-growing-memory -p 'test_*.py' -v
+```
+
+The model tests construct tiny random Qwen instances locally and run on CPU.
+The default pilot uses bf16 for Qwen. If bf16 is unsupported, copy `qa1.json`
+and select `float32`, allowing for its higher GPU memory use. Trainable modules
+use fp32 in both cases. The first model load downloads Qwen3-1.7B and its tokenizer.
+For an offline machine, set `model` to the local pretrained model directory.
+
+## 7. Train the QA1 pilot
+
+```bash
+python experiments/babi-growing-memory/run.py train \
+  --config experiments/babi-growing-memory/qa1.json \
+  --data-dir runs/babi-growing-memory/data-qa1-seed42 \
+  --output runs/babi-growing-memory/qa1-seed42 \
+  --device cuda
+```
+
+Defaults are 2000 optimizer steps, one episode per step, AdamW learning rate
+1e-4, gradient clipping at 1.0, record width 1024, eight attention heads and
+reader injection after blocks 0–3. One episode includes all its questions.
+The source window is 512 tokens. Validation runs every 100 steps over a fixed
+seeded subset of up to 32 validation episodes. Model weights stay frozen.
+
+The output directory must be new. It receives `run.json`, `train.jsonl`,
+`last.pt` and `best.pt`. Checkpoints first appear at validation. `best.pt` is
+selected by validation CE. Hub revision, code hashes and dataset hashes are
+recorded. Preserve these files when moving the run between machines.
+
+GPU memory use depends on the number of questions and story length. All question
+losses for an episode share the writer graph. A long episode may use more memory
+than a single question training example. GPU peak memory has not been measured.
+
+For a short installation check, copy the JSON config and set `steps` to 2,
+`validation_every` to 1 and `validation_episodes` to 1. Give that run its own
+output directory. Use the original config and a new directory for the pilot.
+
+## 8. Resume an interrupted run
+
+```bash
+python experiments/babi-growing-memory/run.py train \
+  --resume runs/babi-growing-memory/qa1-seed42/last.pt \
+  --data-dir runs/babi-growing-memory/data-qa1-seed42 \
+  --output runs/babi-growing-memory/qa1-seed42 \
+  --device cuda
+```
+
+Resume restores the checkpoint config, optimizer, RNG states and step. Use the
+same run directory and dataset manifest. It continues toward the original step
+limit. Steps after the last checkpoint are replayed; their earlier log lines may
+remain in `train.jsonl`, so use the latest occurrence of a step when plotting.
+
+## 9. Evaluate on validation, then test
+
+```bash
+python experiments/babi-growing-memory/run.py evaluate \
+  --checkpoint runs/babi-growing-memory/qa1-seed42/best.pt \
+  --data-dir runs/babi-growing-memory/data-qa1-seed42 \
+  --split validation --limit 20 \
+  --output runs/babi-growing-memory/qa1-seed42-validation20 \
+  --device cuda
+```
+
+After selecting the model/configuration on validation, run the full official test
+split. The default limit of 0 evaluates every episode.
+
+```bash
+python experiments/babi-growing-memory/run.py evaluate \
+  --checkpoint runs/babi-growing-memory/qa1-seed42/best.pt \
+  --data-dir runs/babi-growing-memory/data-qa1-seed42 \
+  --split test \
+  --output runs/babi-growing-memory/qa1-seed42-test \
+  --device cuda
+```
+
+Each command produces `predictions.jsonl` and `report.json`. Conditions include
+original memory, null memory, shuffled memory, counterfactual memory, original
+full context and counterfactual full context. All answers are greedily generated
+with a limit of 16 new tokens. EM lowercases, strips whitespace and trailing
+sentence punctuation. Counterfactual EM measures following the permuted answer.
+Predictions also retain the original answer for diagnosing prior-answer errors.
+
+The counterfactual permutes all six QA1 location names bijectively. Shuffling
+selects another episode with the same number of visible records; skipped cases
+are reported when no donor exists. Full-context comparisons use the frozen
+backbone with the source prefix visible at that question. Memory conditions
+start each answer with only its question prompt and the stored vectors.
+
+## Further implementation queue
 
 | Stage | Required entry point and verification |
 | --- | --- |
-| Sentence storage | Writer that pools contextual sentence states and produces runtime records. Verify gradients through stored values and isolation of the source KV cache. |
-| Oracle reading | Train writer and reader on answer CE, supplying supporting records from the visible prefix. Select checkpoints using validation CE. |
-| Content fidelity | Generate paired source changes with recomputed answers. Evaluate follow rate and preservation of unaffected answers. |
+| Oracle reading | Add an optional supporting-record diagnostic to the dense-reader pilot. |
+| Content fidelity | Extend the QA1 global location permutation to single-fact interventions and unaffected-answer checks. |
 | Learned retrieval | Train question queries and keys with multiple positive supporting records. Evaluate top-8 recall and free-generation answer EM. |
 | Updates | Produce explicit write-action supervision, then train address selection, action and gated content update with retained versions. |
 | Growth | Keep target questions fixed while increasing distractor records to 10, 100, 1000 and 10000. Report retrieval and answer metrics with memory size and latency. |
 
-Each training entry point still needs a runnable command. Before its first model
-run, record model revision, source-context budget, record dimensions, optimizer,
-step budget, prompts and seed in a run config. Planned model seeds are 42, 43 and
-44. Save checkpoints and metrics under `runs/babi-growing-memory/` along with
-the code commit and dataset manifest. Existing bAbI training scripts implement
-the earlier memory architecture; this experiment needs its own training runner.
+Planned model seeds are 42, 43 and 44. Set the model seed in a copy of `qa1.json`
+and use a distinct run directory for each. Keep the prepared dataset fixed.
+Training on tasks beyond QA1 needs task-appropriate prompts and controls.
 
 ## Verification status
 
-The four protocol tests and preparation CLI help were verified on small
-fixtures. Download and conversion of the official archive remain to be run.
-There are no model checkpoints or measured model results for this experiment.
+CPU verification uses small fixtures and tiny random Qwen weights. Full-scale
+training and model-quality evaluation run on the user's GPU machine. The
+repository contains no measured Qwen3-1.7B result for this experiment yet.

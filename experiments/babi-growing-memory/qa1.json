@@ -1,0 +1,19 @@
+{
+  "model": "Qwen/Qwen3-1.7B",
+  "revision": "main",
+  "dtype": "bfloat16",
+  "memory_width": 1024,
+  "heads": 8,
+  "injection_indices": [0, 1, 2, 3],
+  "gate_bias": -2.0,
+  "source_window": 512,
+  "steps": 2000,
+  "episodes_per_step": 1,
+  "learning_rate": 0.0001,
+  "weight_decay": 0.01,
+  "clip_norm": 1.0,
+  "validation_every": 100,
+  "validation_episodes": 32,
+  "max_new_tokens": 16,
+  "seed": 42
+}

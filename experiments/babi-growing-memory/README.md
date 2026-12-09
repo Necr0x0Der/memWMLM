@@ -7,9 +7,11 @@ Commands for preparing and checking the data are in [RUNBOOK.md](RUNBOOK.md).
 
 ## Status
 
-The episode preparation script and protocol tests are implemented. The neural
-writer, indexed retrieval, update controller and training runner are pending.
-No training or benchmark evaluation has run. This README holds the local
+Episode preparation, the sentence writer, dense reader, training, checkpoint
+resume and controlled evaluation are implemented. Indexed retrieval and the
+write-update controller remain pending. CPU checks use a tiny random Qwen.
+Qwen3-1.7B training and benchmark evaluation are to run on the user's GPU machine.
+This README holds the local
 experiment record for a future GitHub issue. Related evidence is in
 [issue #24](https://github.com/Necr0x0Der/memWMLM/issues/24).
 
@@ -40,6 +42,39 @@ their original split. Different episodes can still share synthetic vocabulary
 or facts; this split measures held-out stories, not unseen names or templates.
 
 ## Planned architecture and training
+
+### QA1 pilot amendment, 2026-12-09
+
+The first runnable pilot trains writer and reader jointly with dense attention
+over every visible sentence record. The original oracle-first schedule below
+remains a possible diagnostic. The pilot uses answer CE without support-label
+inputs. Base Qwen is frozen, with fp32 writer/readers and a bf16 backbone.
+An optimizer step averages question losses within each sampled episode, then
+averages episodes. Validation selection uses mean per-question answer CE.
+
+`model.py` pools each sentence using one learned query and multihead attention.
+The source pass sees a rolling 512-token suffix of preceding source sentences
+and the entire current sentence. Only the current sentence's states are pooled.
+A sentence longer than the source window raises an error. A sinusoidal record
+position is added to keys and values to preserve event order. There is one
+1024-dimensional key and value per sentence, occupying 8192 bytes in fp32.
+The store grows by appending records; four readers inject after layers 0–3.
+
+`run.py` trains this channel and performs greedy QA1 evaluation with original,
+null, shuffled and location-permuted memory. Frozen text-in-context references
+are evaluated on original and permuted stories. The location permutation changes
+every standard QA1 location consistently and preserves movement semantics.
+Shuffled records come from another episode with the same visible record count.
+The donor rule is deterministic; it does not guarantee identical answer
+frequencies. Predictions include donor IDs. This pilot supports QA1 only.
+
+`qa1.json` fixes the first run's hyperparameters. Model revision is resolved
+on initial load and saved for evaluation/resume. Training logs, source hashes,
+manifest hash, trainable parameter count and checkpoint selection are recorded.
+Each checkpoint contains the memory parameters, optimizer and RNG states.
+The runbook contains the executable commands.
+
+### Further stages
 
 - Contextualize incoming sentences with a bounded causal source context. Pool
   states belonging to each sentence into one record. Specify context length,
@@ -121,10 +156,9 @@ Use a new output directory for another dataset variant.
 
 ## Handoff
 
-`prepare.py` is usable without model dependencies. Tests cover chronology,
-support mapping, episode splitting and output provenance on small fixtures.
-The full official dataset preparation and all model experiments remain pending.
-Next implement and verify sentence writing and oracle reading, including
-gradient flow and strict source isolation, before adding learned retrieval and
-updates. Training evidence for reliable compression, update addressing and
-retention at increasing scale is still required.
+`prepare.py` is usable without model dependencies. `test_model.py` uses a tiny
+random Qwen to check writer gradients, frozen backbone, source isolation,
+generation, checkpoint resume and evaluation. `run.py` is ready for the QA1
+pilot on the user's GPU machine. Official-data training results, indexed
+retrieval, explicit updates, growth evaluation and cross-task transfer are
+pending. Training evidence for reliable sentence compression is still required.

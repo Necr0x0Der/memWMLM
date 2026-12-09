@@ -3,6 +3,8 @@
 Branch `experiment/babi-growing-memory`, based on `issue-20-query-reading` at
 `57750d4`. Initial experiment record dated 2026-12-09.
 
+Commands for preparing and checking the data are in [RUNBOOK.md](RUNBOOK.md).
+
 ## Status
 
 The episode preparation script and protocol tests are implemented. The neural

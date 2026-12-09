@@ -33,7 +33,9 @@ def tiny_model(config=None, device="cpu"):
         head_dim=8, max_position_embeddings=2048,
         eos_token_id=1, pad_token_id=0,
     )).to(device)
-    return SentenceMemoryQwen(backbone, width=16, heads=2, injection_indices=(0, 1)), ByteTokenizer()
+    vectors = (config or {}).get("vectors_per_sentence", 1)
+    return SentenceMemoryQwen(backbone, width=16, heads=2, injection_indices=(0, 1),
+                              vectors_per_sentence=vectors), ByteTokenizer()
 
 
 STORY = (
@@ -105,6 +107,54 @@ class ModelTests(unittest.TestCase):
         self.assertGreater(float(model.writer.query.grad.norm()), 0)
         model.close()
 
+    def test_four_vectors_keep_sentence_order_and_receive_gradients(self):
+        model, tokenizer = tiny_model({"vectors_per_sentence": 4})
+        episode = {"events": [
+            {"type": "write", "text": "Mary went to the kitchen."},
+            {"type": "question", "visible_record_count": 1},
+            {"type": "write", "text": "Mary went to the garden."},
+            {"type": "question", "visible_record_count": 2},
+        ]}
+        positions = []
+        handle = model.writer.register_forward_pre_hook(lambda module, inputs: positions.append(inputs[1]))
+        questions = list(episode_questions(model, tokenizer, episode, 128))
+        self.assertEqual(positions, [0, 1])
+        self.assertEqual([memory.keys.shape[1] for _, memory, _ in questions], [4, 8])
+        self.assertTrue(torch.equal(questions[0][1].values, questions[1][1].values[:, :4]))
+        loss = answer_loss(model, tokenizer, "Where is Mary?", "garden", questions[-1][1])
+        loss.backward()
+        self.assertTrue((model.writer.query.grad.norm(dim=-1) > 0).all())
+        handle.remove()
+        model.close()
+
+    def test_shared_initialization_and_old_checkpoint(self):
+        torch.manual_seed(7)
+        single, _ = tiny_model()
+        single_state = single.trainable_state_dict()
+        torch.manual_seed(7)
+        multiple, _ = tiny_model({"vectors_per_sentence": 4})
+        multiple_state = multiple.trainable_state_dict()
+        for name, value in single_state.items():
+            if name == "writer.query":
+                self.assertTrue(torch.equal(value, multiple_state[name][:, :1]))
+            else:
+                self.assertTrue(torch.equal(value, multiple_state[name]), name)
+        restored, _ = tiny_model()
+        restored.load_trainable_state_dict(single_state)
+        self.assertEqual(restored.vectors_per_sentence, 1)
+        for model in (single, multiple, restored):
+            model.close()
+
+    def test_fixed_training_subset_matches_evaluation(self):
+        episodes = [{"episode_id": str(i)} for i in range(50)]
+        selected = run.training_subset(episodes, 32, 42)
+        checkpoint = {"provenance": {"training_episode_ids": [item["episode_id"] for item in selected]}}
+        self.assertEqual(run.checkpoint_training_subset(episodes, checkpoint), selected)
+        self.assertEqual(run.checkpoint_training_subset(episodes, {}), episodes)
+        self.assertEqual(run.training_subset(episodes, 32, 42), selected)
+        with self.assertRaises(ValueError):
+            run.training_subset(episodes, 51, 42)
+
     def test_full_train_resume_and_evaluation(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -114,7 +164,8 @@ class ModelTests(unittest.TestCase):
             prepare(root, data, [1], 0.25, 42)
             config = json.loads(Path(__file__).with_name("qa1.json").read_text())
             config.update(steps=2, validation_every=1, validation_episodes=1,
-                          source_window=128, max_new_tokens=2, dtype="float32")
+                          source_window=128, max_new_tokens=2, dtype="float32",
+                          train_episodes=2, vectors_per_sentence=4)
             config_path = root / "config.json"
             config_path.write_text(json.dumps(config))
             output = root / "training"
@@ -143,11 +194,21 @@ class ModelTests(unittest.TestCase):
                 evaluate_args = argparse.Namespace(checkpoint=output / "best.pt", data_dir=data,
                     split="test", output=root / "evaluation", device="cpu", limit=2)
                 run.evaluate(evaluate_args)
+                evaluate_args.split = "train"
+                evaluate_args.limit = 0
+                evaluate_args.output = root / "train-evaluation"
+                run.evaluate(evaluate_args)
             report = json.loads((root / "evaluation/report.json").read_text())
             self.assertEqual(report["metrics"]["original_memory"]["count"], 4)
             self.assertEqual(report["metrics"]["shuffled_memory"]["count"], 4)
             self.assertEqual(report["metrics"]["counterfactual_memory"]["count"], 4)
             self.assertEqual(report["skipped_shuffles"], 0)
+            train_report = json.loads((root / "train-evaluation/report.json").read_text())
+            self.assertEqual(train_report["episodes"], 2)
+            predictions = [json.loads(line) for line in (root / "train-evaluation/predictions.jsonl").read_text().splitlines()]
+            self.assertEqual({row["episode_id"] for row in predictions},
+                             set(first_run["provenance"]["training_episode_ids"]))
+            self.assertTrue(all(row["memory_vectors"] == row["records"] * 4 for row in predictions))
 
     def test_counterfactual_changes_locations_and_answers(self):
         episode = {"events": [

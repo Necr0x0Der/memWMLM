@@ -12,14 +12,21 @@ from memwmlm.training.reset_pair import causal_answer_loss
 
 
 class SentenceWriter(nn.Module):
-    def __init__(self, hidden_size, width, heads):
+    def __init__(self, hidden_size, width, heads, vectors_per_sentence=1):
         super().__init__()
+        if not isinstance(vectors_per_sentence, int) or vectors_per_sentence < 1:
+            raise ValueError("vectors_per_sentence must be a positive integer")
         self.projection = nn.Linear(hidden_size, width)
         self.query = nn.Parameter(torch.randn(1, 1, width) / math.sqrt(width))
         self.pool = nn.MultiheadAttention(width, heads, batch_first=True)
         self.norm = nn.LayerNorm(width)
         self.key = nn.Linear(width, width)
         self.value = nn.Linear(width, width)
+        if vectors_per_sentence > 1:
+            # Preserve the shared modules and RNG stream of the one-query model.
+            with torch.random.fork_rng(devices=[]):
+                extra = torch.randn(1, vectors_per_sentence - 1, width) / math.sqrt(width)
+            self.query = nn.Parameter(torch.cat((self.query.detach(), extra), dim=1))
 
     def forward(self, states, position):
         encoded = self.projection(states.float())
@@ -45,12 +52,14 @@ def append_record(memory, record):
 
 
 class SentenceMemoryQwen(FrozenQwenWithMemory):
-    def __init__(self, qwen, width=1024, heads=8, injection_indices=(0, 1, 2, 3), gate_bias=-2.0):
+    def __init__(self, qwen, width=1024, heads=8, injection_indices=(0, 1, 2, 3), gate_bias=-2.0,
+                 vectors_per_sentence=1):
         super().__init__(qwen, MemoryQwenConfig(
             memory_width=width, writer_heads=heads, reader_heads=heads,
             injection_indices=tuple(injection_indices), gate_bias_init=gate_bias,
         ))
-        self.writer = SentenceWriter(qwen.config.hidden_size, width, heads).to(self.device)
+        self.vectors_per_sentence = vectors_per_sentence
+        self.writer = SentenceWriter(qwen.config.hidden_size, width, heads, vectors_per_sentence).to(self.device)
         # Keep trainable modules and optimizer states in fp32 with a bf16 backbone.
         self.readers.float()
 
@@ -77,7 +86,7 @@ class SentenceMemoryQwen(FrozenQwenWithMemory):
                 input_ids=ids, attention_mask=torch.ones_like(ids), use_cache=False,
                 output_hidden_states=True, return_dict=True,
             ).hidden_states[-1][:, -len(sentence):].detach()
-        position = 0 if memory is None else memory.keys.shape[1]
+        position = 0 if memory is None else memory.keys.shape[1] // self.vectors_per_sentence
         record = self.writer(states, position)
         return tokens, append_record(memory, record)
 
@@ -108,7 +117,7 @@ def episode_questions(model, tokenizer, episode, source_window):
             history, memory = model.write_sentence(tokenizer, event["text"], history, memory, source_window)
             story.append(event["text"])
         else:
-            if memory is None or memory.keys.shape[1] != event["visible_record_count"]:
+            if memory is None or memory.keys.shape[1] != event["visible_record_count"] * model.vectors_per_sentence:
                 raise ValueError("Invalid question prefix")
             yield event, memory, list(story)
 

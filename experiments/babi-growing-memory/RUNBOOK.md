@@ -307,6 +307,79 @@ First check validation, then evaluate the selected configuration on test.
   --device cuda
 ```
 
+## 11. Compare one and four vectors on 32 training histories
+
+Use the existing QA1 data directory. Both supplied configs select the same
+32 episodes from the training split, using seed 42. Each run trains for 2000
+steps on that fixed subset. The model remains Qwen3-1.7B, with width 1024 and
+one episode per optimizer step. Training histories are sampled repeatedly.
+
+```bash
+.venv/bin/python experiments/babi-growing-memory/run.py train \
+  --config experiments/babi-growing-memory/qa1-overfit32-v1.json \
+  --data-dir runs/babi-growing-memory/data-qa1-seed42 \
+  --output runs/babi-growing-memory/qa1-overfit32-v1-seed42 \
+  --device cuda
+
+.venv/bin/python experiments/babi-growing-memory/run.py train \
+  --config experiments/babi-growing-memory/qa1-overfit32-v4.json \
+  --data-dir runs/babi-growing-memory/data-qa1-seed42 \
+  --output runs/babi-growing-memory/qa1-overfit32-v4-seed42 \
+  --device cuda
+```
+
+The new config fields are `train_episodes: 32` and `vectors_per_sentence: 1`
+or `4`. Four queries produce four key/value pairs per sentence. Ten sentences
+therefore yield 40 pairs. The reader can attend to each pair individually.
+Missing fields in earlier configs/checkpoints mean the full train split and
+one pair per sentence. A new vector count requires a fresh training run.
+
+The first query and shared parameter initialization are matched across the
+two runs. The extra three queries add 3072 trainable parameters. Runtime memory
+for each sentence is 8 KiB for one pair or 32 KiB for four pairs. Source encoding
+is identical. The increased reader/writer attention cost must be timed on the
+GPU machine. Restricting the training set to 32 histories leaves the optimizer
+step count at 2000, so training time is not reduced in proportion to dataset size.
+
+Evaluate the final checkpoint on all 32 histories used for training. The
+checkpoint saves their IDs, and `--split train` automatically selects them.
+Here `last.pt` measures fit after the full training budget; `best.pt` is still
+selected by held-out validation CE.
+
+```bash
+for vectors in 1 4; do
+  .venv/bin/python experiments/babi-growing-memory/run.py evaluate \
+    --checkpoint "runs/babi-growing-memory/qa1-overfit32-v${vectors}-seed42/last.pt" \
+    --data-dir runs/babi-growing-memory/data-qa1-seed42 \
+    --split train --limit 0 \
+    --output "runs/babi-growing-memory/qa1-overfit32-v${vectors}-seed42-train" \
+    --device cuda
+done
+```
+
+This covers 160 questions per model in the original QA1 data and runs all six
+conditions. Compare `original_memory` and `counterfactual_memory` in each
+`report.json`, along with the null/shuffled and full-context references.
+High accuracy on these fitted histories needs counterfactual and held-out
+checks before drawing conclusions about storing unseen content.
+
+Use the same final checkpoints for a held-out validation comparison.
+
+```bash
+for vectors in 1 4; do
+  .venv/bin/python experiments/babi-growing-memory/run.py evaluate \
+    --checkpoint "runs/babi-growing-memory/qa1-overfit32-v${vectors}-seed42/last.pt" \
+    --data-dir runs/babi-growing-memory/data-qa1-seed42 \
+    --split validation --limit 32 \
+    --output "runs/babi-growing-memory/qa1-overfit32-v${vectors}-seed42-validation" \
+    --device cuda
+done
+```
+
+Each new output directory must be unused. If interrupted during training,
+resume with the relevant `last.pt` and the original training output directory
+as in step 8. The saved config restores both vector count and training subset.
+
 ## Further implementation queue
 
 | Stage | Required entry point and verification |

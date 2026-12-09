@@ -43,6 +43,32 @@ or facts; this split measures held-out stories, not unseen names or templates.
 
 ## Planned architecture and training
 
+### Fixed-32-episode capacity comparison, 2026-12-10
+
+`qa1-overfit32-v1.json` and `qa1-overfit32-v4.json` select the same 32 training
+episodes deterministically with seed 42. Each run samples only these episodes
+for 2000 steps. Both use width 1024 and otherwise identical settings. This
+diagnostic tests fitting a small fixed set before further full-dataset runs.
+
+`vectors_per_sentence` controls the number of learned pooling queries. Each
+query produces a key/value pair. Four queries produce four pairs for each
+sentence. The reader attends to the flattened pairs, with the same sentence
+position encoding for all pairs belonging to a sentence. Existing checkpoints
+without this setting use one query. Old records remain intact when appending.
+Shared writer/reader parameters and the first query have identical initial
+values across the two configurations under the same seed. The extra three
+queries add 3072 parameters. Runtime storage grows from 8192 to 32768 bytes per
+sentence in fp32.
+
+`train_episodes` defaults to 0 (the full training split). Selected episode IDs
+are saved in the run record and checkpoint. Evaluation with `--split train`
+uses the checkpoint's training episode IDs when present. For this diagnostic,
+evaluate `last.pt` on all 32 fitted episodes and on validation. `best.pt`
+continues to mean best held-out validation CE. Measure train EM and
+counterfactual EM for both capacities. High training EM alone can reflect
+answers stored in trained parameters. Counterfactuals and held-out evaluation
+remain necessary to assess content transfer.
+
 ### QA1 pilot amendment, 2026-12-09
 
 The first runnable pilot trains writer and reader jointly with dense attention

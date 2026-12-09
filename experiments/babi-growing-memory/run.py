@@ -32,6 +32,12 @@ def read_split(directory, split):
 
 
 def validate_config(config):
+    vectors = config.get("vectors_per_sentence", 1)
+    subset = config.get("train_episodes", 0)
+    if not isinstance(vectors, int) or vectors < 1:
+        raise ValueError("vectors_per_sentence must be a positive integer")
+    if not isinstance(subset, int) or subset < 0:
+        raise ValueError("train_episodes must be a nonnegative integer (0 means all)")
     for key in ("steps", "episodes_per_step", "validation_every", "validation_episodes",
                 "memory_width", "heads", "source_window", "max_new_tokens"):
         if config[key] <= 0:
@@ -59,6 +65,7 @@ def load_model(config, device):
     model = SentenceMemoryQwen(
         qwen, config["memory_width"], config["heads"],
         config["injection_indices"], config["gate_bias"],
+        vectors_per_sentence=config.get("vectors_per_sentence", 1),
     )
     return model, tokenizer
 
@@ -67,6 +74,23 @@ def save_checkpoint(path, payload):
     temporary = path.with_suffix(".tmp")
     torch.save(payload, temporary)
     temporary.replace(path)
+
+
+def training_subset(episodes, count, seed):
+    if count == 0:
+        return episodes
+    if count > len(episodes):
+        raise ValueError(f"Requested {count} training episodes, dataset contains {len(episodes)}")
+    # Match the seeded permutation used by evaluate --split train --limit.
+    return random.Random(seed).sample(episodes, len(episodes))[:count]
+
+
+def checkpoint_training_subset(episodes, checkpoint):
+    ids = checkpoint.get("provenance", {}).get("training_episode_ids")
+    if ids is None:
+        return episodes
+    by_id = {episode["episode_id"]: episode for episode in episodes}
+    return [by_id[episode_id] for episode_id in ids]
 
 
 @torch.no_grad()
@@ -86,6 +110,11 @@ def train(args):
     validate_config(config)
     data_dir = args.data_dir.resolve()
     train_data = read_split(data_dir, "train")
+    train_data = training_subset(train_data, config.get("train_episodes", 0), config["seed"])
+    if checkpoint:
+        saved_ids = checkpoint.get("provenance", {}).get("training_episode_ids")
+        if saved_ids is not None and saved_ids != [episode["episode_id"] for episode in train_data]:
+            raise ValueError("Resume training subset differs from the checkpoint")
     validation = read_split(data_dir, "validation")
     validation = random.Random(config["seed"]).sample(validation, min(len(validation), config["validation_episodes"]))
     manifest_hash = digest(data_dir / "manifest.json")
@@ -121,10 +150,13 @@ def train(args):
         "torch_version": torch.__version__, "device": args.device,
         "source_hashes": {name: digest(Path(__file__).parent / name) for name in ("run.py", "model.py")},
         "validation_episode_ids": [item["episode_id"] for item in validation],
+        "training_episode_ids": [item["episode_id"] for item in train_data],
     }
     provenance_path = args.output / (f"resume-{step}.json" if checkpoint else "run.json")
     provenance_path.write_text(json.dumps(provenance, indent=2) + "\n")
-    print(json.dumps(provenance), flush=True)
+    print(json.dumps({"event": "model_initialized", "config": config,
+                      "trainable_parameters": provenance["trainable_parameters"],
+                      "training_episodes": len(train_data), "validation_episodes": len(validation)}), flush=True)
     model.train()
     with (args.output / "train.jsonl").open("a") as log:
         for step in range(step + 1, config["steps"] + 1):
@@ -195,6 +227,8 @@ def evaluate(args):
     if digest(args.data_dir / "manifest.json") != checkpoint["manifest_sha256"]:
         raise ValueError("Evaluation requires the training dataset manifest")
     episodes = read_split(args.data_dir, args.split)
+    if args.split == "train":
+        episodes = checkpoint_training_subset(episodes, checkpoint)
     episodes = random.Random(config["seed"]).sample(episodes, len(episodes))
     if args.limit:
         episodes = episodes[:args.limit]
@@ -237,7 +271,8 @@ def evaluate(args):
                                "condition": condition, "question": event["question"], "answer": event["answer"],
                                "original_answer": original_answers[event["event_id"]],
                                "prediction": prediction, "correct": correct, "donor_episode_id": donor_id,
-                               "records": memory.keys.shape[1],
+                               "records": event["visible_record_count"],
+                               "memory_vectors": memory.keys.shape[1],
                                "memory_bytes": memory.keys.numel() * memory.keys.element_size() + memory.values.numel() * memory.values.element_size()}
                         stream.write(json.dumps(row) + "\n")
                 stream.flush()

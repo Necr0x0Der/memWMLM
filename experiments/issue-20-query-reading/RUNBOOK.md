@@ -4,6 +4,29 @@ This experiment tests where a frozen Qwen3-4B uses information from a story
 while answering a room question. The story stays in context. The experiment
 does not yet test source-free memory.
 
+## Original validation without answer options
+
+Before interpreting the 69% on the new letter-room stories against the earlier
+97.7%, run this diagnostic on **the original issue #20 validation file**. It
+uses the same 500 counterfactual families, same frozen Qwen3-4B revision, and
+the existing `chat_room` question format, which lists no answer options and
+asks for exactly one room name. The model generates its answer greedily; this
+is a different measurement from scoring the next-token likelihood of A/B/C.
+
+```bash
+.venv/bin/python experiments/issue-20-query-reading/evaluate_original_validation_open.py \
+  --dataset-dir datasets/issue-20-v2 \
+  --output-dir runs/issue-20/original-validation-open-room
+```
+
+The script checks the original dataset and generator hashes, writes each raw
+answer under `pairs/`, resumes completed pairs, and creates `summary.json`.
+`strict_correct` requires the entire generated answer to be just a room name
+(with an optional article or final punctuation). `first_mention_correct`
+allows extra text and counts the first room mentioned. Inspect both numbers
+and raw answers; do not compare this generated-answer accuracy directly with
+the earlier two-option likelihood score as if only the options changed.
+
 ## Dataset
 
 The local generator reuses the event simulator and counterfactual family

@@ -1,0 +1,74 @@
+{
+ "L6-center": {
+  "question_mentions_with_same_surface_in_corpus": 1094,
+  "mean_cos_to_best_same_surface": 0.944,
+  "nearest_mention_is_same_surface": 0.947,
+  "mean_cos_random_mention_pairs": 0.653
+ },
+ "L6-zscore": {
+  "question_mentions_with_same_surface_in_corpus": 1094,
+  "mean_cos_to_best_same_surface": 0.821,
+  "nearest_mention_is_same_surface": 0.901,
+  "mean_cos_random_mention_pairs": -0.001
+ },
+ "L9-center": {
+  "question_mentions_with_same_surface_in_corpus": 1094,
+  "mean_cos_to_best_same_surface": 0.878,
+  "nearest_mention_is_same_surface": 0.823,
+  "mean_cos_random_mention_pairs": 0.505
+ },
+ "L9-zscore": {
+  "question_mentions_with_same_surface_in_corpus": 1094,
+  "mean_cos_to_best_same_surface": 0.699,
+  "nearest_mention_is_same_surface": 0.782,
+  "mean_cos_random_mention_pairs": 0.002
+ },
+ "L12-center": {
+  "question_mentions_with_same_surface_in_corpus": 1094,
+  "mean_cos_to_best_same_surface": 0.794,
+  "nearest_mention_is_same_surface": 0.816,
+  "mean_cos_random_mention_pairs": 0.258
+ },
+ "L12-zscore": {
+  "question_mentions_with_same_surface_in_corpus": 1094,
+  "mean_cos_to_best_same_surface": 0.608,
+  "nearest_mention_is_same_surface": 0.697,
+  "mean_cos_random_mention_pairs": 0.0
+ },
+ "L15-center": {
+  "question_mentions_with_same_surface_in_corpus": 1094,
+  "mean_cos_to_best_same_surface": 0.695,
+  "nearest_mention_is_same_surface": 0.727,
+  "mean_cos_random_mention_pairs": 0.173
+ },
+ "L15-zscore": {
+  "question_mentions_with_same_surface_in_corpus": 1094,
+  "mean_cos_to_best_same_surface": 0.521,
+  "nearest_mention_is_same_surface": 0.618,
+  "mean_cos_random_mention_pairs": 0.001
+ },
+ "L18-center": {
+  "question_mentions_with_same_surface_in_corpus": 1094,
+  "mean_cos_to_best_same_surface": 0.685,
+  "nearest_mention_is_same_surface": 0.776,
+  "mean_cos_random_mention_pairs": 0.05
+ },
+ "L18-zscore": {
+  "question_mentions_with_same_surface_in_corpus": 1094,
+  "mean_cos_to_best_same_surface": 0.564,
+  "nearest_mention_is_same_surface": 0.637,
+  "mean_cos_random_mention_pairs": -0.0
+ },
+ "L21-center": {
+  "question_mentions_with_same_surface_in_corpus": 1094,
+  "mean_cos_to_best_same_surface": 0.679,
+  "nearest_mention_is_same_surface": 0.774,
+  "mean_cos_random_mention_pairs": 0.01
+ },
+ "L21-zscore": {
+  "question_mentions_with_same_surface_in_corpus": 1094,
+  "mean_cos_to_best_same_surface": 0.629,
+  "nearest_mention_is_same_surface": 0.729,
+  "mean_cos_random_mention_pairs": -0.002
+ }
+}

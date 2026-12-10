@@ -364,17 +364,22 @@ Issue: https://github.com/Necr0x0Der/memWMLM/issues/18 (discussion; experiments 
 
 **Decision (forward):** close #18 and do not use the delta rule as a token-level memory. Per-passage records continue in #24 (a record that carries content); storing them in one matrix waits for such a record.
 
-## 2026-12-10 — Issue #24 (interim): a per-token memory read by a frozen Qwen follows swapped content; a gap to the matched text control remains
+## 2026-12-11 — Issue #24 (interim): with swaps in training, a compact record and a per-token memory both carry swapped content; trained models learn extraction; a gap to text + LoRA remains
 
-Issue: https://github.com/Necr0x0Der/memWMLM/issues/24 (follow-up of #22: a record that carries content, not a pointer). Experiments: `experiments/issue-24-sidecar-comparison/`; results in https://github.com/Necr0x0Der/memWMLM/issues/24#issuecomment-7591449290. Qwen3-1.7B frozen; counterfactual dataset from TriviaQA: each passage has the original, a same-type swap and a nonsense swap (answer categories labelled by Qwen3-4B); eval = the 1,024 banks-v2 passages, swaps never seen in training. Follow = the swapped answer is named. Single seed.
+Issue: https://github.com/Necr0x0Der/memWMLM/issues/24 (follow-up of #22: a record that carries content, not a pointer). Results: https://github.com/Necr0x0Der/memWMLM/issues/24#issuecomment-7591449290 (text baselines, LoRAs, per-token sidecar) and https://github.com/Necr0x0Der/memWMLM/issues/24#issuecomment-7602834324 (the #22 record on the same mix; corrected summary). Code: `experiments/issue-24-sidecar-comparison/`, `experiments/issue-22-record-fidelity/` (`--mix counterfactual`, `--data counterfactual`). Qwen3-1.7B frozen; counterfactual TriviaQA: each passage has the original, a same-type swap and a nonsense swap (answer categories by Qwen3-4B); eval = the 1,024 banks-v2 passages, swaps never seen in training. Follow = the swapped answer is named. Models trained on the mix see 4 versions of each passage per batch. Single seed.
 
-- **Frozen Qwen, passage as text:** follow 38.5% (same type) / 28.0% (nonsense) for 1.7B; for 4B the instruction matters ("fictional world" framing: about 52% / 44% on the context-correct subset). Text + LoRA trained on originals: EM 78.5, follow 53 / 35.
-- **Trained on the counterfactual mix** (batches of several versions of one passage), the original answer under a swap falls to about 0% for every model:
-  - text + LoRA r16, all 28 layers: follow 92.9 / 95.1, EM on originals 75.8;
-  - text + LoRA r8, layers 0–3 (the shape of the sidecar's application LoRA): 87.6 / 87.7, EM 70.8;
-  - per-token sidecar (`FrozenQwenWithMemory`, repro init, 20k + 36k steps): 81.0 / 85.6, EM 60.3; a further 40k steps at the same lr gave no gain.
-- **Sidecar − matched control:** equal on nonsense swaps (−2.1 [−4.5, +0.4]); behind on same-type swaps (−6.6 [−9.4, −4.0]) and on original passages (−10.5 [−13.6, −7.6]).
-- The #22 record follows a swap in 4% (banks-v2 swaps, SQuAD-trained); the same sidecar trained on SQuAD, 24%. The pointer behaviour of #22 is a property of that record and reader, not of a frozen base.
-- Cost: ≈ 1.1 MB per 43-token passage, 445 M trained parameters; by the #18 decision a per-token memory is not a candidate design, only a reference for what a frozen 1.7B reaches when memory keeps every token.
+| eval, 1,024 questions | EM original | follow same type | follow nonsense |
+|---|---:|---:|---:|
+| text, frozen Qwen | 70.8 | 38.5 | 28.0 |
+| text + LoRA r16, 28 layers, mix | 75.8 | 92.9 | 95.1 |
+| text + LoRA r8, layers 0–3, mix | 70.8 | 87.6 | 87.7 |
+| per-token sidecar, ≈ 1.1 MB per passage, 445 M params, mix | 60.3 | 81.0 | 85.6 |
+| #22 record m = 16, 64 KB, 14.85 M params, mix | 45.0 | 73.9 | 81.2 |
+| #22 record m = 16, SQuAD only | 44.5 | 4.4 (banks-v2 swaps) | — |
 
-**Decision (forward, open):** use the sidecar as the reference and test compression inside it (m latent queries over the per-token cells, readers unchanged): EM and follow as functions of m and bytes per record. The counterfactual follow rate is the content-use measure for #24 and #25. Not established: whether the remaining gap comes from the read placement (blocks 0–3 only) or from training (no lr decay, no regularisation search, validation not clean of training answers); whether repro pre-training is needed (the scratch run did not converge).
+- **The pointer behaviour of #22 came mainly from the training signal:** with swaps in training the same 64 KB record follows unseen swaps and almost never gives the original answer (≤ 0.1%). Architecture matters less: the matched SQuAD-only comparison gave sidecar 24% vs record 4%; on the mix the sidecar leads by 7.0 [3.9, 10.1] and 4.5 [1.9, 7.2] points of follow at 17 times the bytes. On original passages the record is far behind (45 vs 60 EM) and the record holds no reconstructable text.
+- **Models trained on the mix learn to extract the inserted answer from the passage rather than to answer the question:** every trained model follows swaps more often than it answers original passages, ordered nonsense ≥ same type > original, while frozen Qwen shows the opposite order. Original-passage EM is also stricter (TriviaQA aliases vs a copied inserted string). Follow shows content use and the absence of answers from the weights but overstates reading quality; original-passage EM has to be read with this in mind.
+- **Memory trails text + LoRA, less at equal LoRA size:** against LoRA of the sidecar's shape the sidecar is −6.6 / −2.1 on follow and −10.5 on original EM, the record −13.7 / −6.5 and −25.8.
+- More training saturated: the sidecar after 56k steps, the record after about 42k; lr decay, regularisation and seeds not tried.
+
+**Decision (forward, open):** #24 stays open. Report both follow and original-passage EM for any memory; follow alone is not a measure of reading. Not established: why the record is weak on original passages (a likely reason, untested: the writer does not see the question and nothing marks the fact to be asked, while a swap marks itself); whether a record keeps a passage or one salient span (needs a swap of a fact that is not asked; the dataset has one question per passage); where the remaining gap to text + LoRA comes from. The sidecar is a reference, not a design (#18: per-token memory is the wrong unit).

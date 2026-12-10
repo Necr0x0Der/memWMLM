@@ -471,3 +471,40 @@ or interference among records. A low oracle score motivates investigation of
 the writer/reader channel, but is not proof of lost information: oracle filtering
 changes the reader's input distribution. Gold supports are privileged labels;
 this is a diagnostic, not deployable accuracy or evidence of learned retrieval.
+
+## 14. Train a sentence selector on frozen memory
+
+The selector learns from the full training split using gold supporting-record
+indices. Qwen, writer and readers are frozen. Each sentence is represented by
+its concatenated stored keys and values. The question uses the last hidden
+state of its question-only prompt. Trainable key/query projections and a scorer
+combine content with log-transformed record age. This scorer evaluates every
+sentence and is not yet a graph-compatible nearest-neighbor index.
+
+Training encodes train and validation once into RAM, then runs 20 epochs of
+supervised selection cross-entropy, one question per optimizer step. For the
+standard split this is 9,000 steps per epoch. Best checkpoint selection uses
+full-validation top-1 retrieval accuracy. This pilot does not resume interrupted
+training. Use a fresh output directory for each run.
+
+```bash
+.venv/bin/python experiments/babi-growing-memory/retrieve.py train \
+  --checkpoint runs/babi-growing-memory/qa1-full-v4-10k-seed42/best.pt \
+  --data-dir runs/babi-growing-memory/data-qa1-seed42 \
+  --output runs/babi-growing-memory/qa1-selector-seed42 \
+  --epochs 20 --device cuda
+
+.venv/bin/python experiments/babi-growing-memory/retrieve.py evaluate \
+  --checkpoint runs/babi-growing-memory/qa1-full-v4-10k-seed42/best.pt \
+  --selector runs/babi-growing-memory/qa1-selector-seed42/best.pt \
+  --data-dir runs/babi-growing-memory/data-qa1-seed42 \
+  --split validation \
+  --output runs/babi-growing-memory/qa1-selector-seed42-validation \
+  --device cuda
+```
+
+Evaluation chooses a sentence without support labels, passes its original pairs
+to the reader, and reports retrieval top-1 and answer exact match. Support
+labels are used only for scoring during evaluation. To evaluate the official
+test after validation, change `--split` to `test` and use a new output directory.
+Compare against full-memory and oracle results for the same split/checkpoint.

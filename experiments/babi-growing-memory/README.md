@@ -217,3 +217,16 @@ helps; it is not an unbiased test result or a definitive separation of writer an
 reader errors. Runbook section 13 gives the GPU command. Null/shuffle and
 full-context controls remain in the preceding ordinary evaluation; this mode
 only reruns original memory and oracle memory.
+
+## Protocol amendment: supervised sentence selection
+
+`retrieve.py` learns a selector from train support labels while keeping the
+existing Qwen, writer and readers frozen. Train on all QA1 train histories for
+20 epochs, seed 42, AdamW learning rate 1e-4. Select the epoch by full-validation
+retrieval top-1 accuracy. The selector scores question-record interactions and
+explicit record age, then sends one sentence's original pairs to the reader.
+Primary measurements are retrieval top-1 and generated answer exact match on
+validation, followed by exploratory test evaluation. Previous test/oracle
+results motivated this design. This is a supervised dense selector; graph
+indexing and joint writer/reader training are subsequent experiments. Compare
+full-memory, selected-memory and oracle-memory results on matching splits.

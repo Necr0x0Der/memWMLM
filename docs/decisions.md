@@ -351,3 +351,15 @@ Issue: https://github.com/Necr0x0Der/memWMLM/issues/20. Experiment and tables: `
 - **Aux decoder:** exact final state 79.8% (validation) and 91.7% (new names), 0% on the held-out event composition, where the transferred object's room is right in 1 of 1,000 stories (815 times it gives the object's initial room). Decodable for trained compositions, does not generalize to a new one; whether the state is missing or the decoder fails to read it is not separated.
 
 **Decision (forward):** close #20 without further runs. Reusable: the story generator with the world state after each sentence, counterfactual pairs, and held-out name and composition splits. Together with #12: frozen-model probes and adapters do not settle Direction C. *Proposed, not decided:* test its question (an auxiliary content objective vs next-token only) in the from-scratch testbed of #25, measured by the follow rate on swapped content (#24) and on held-out compositions.
+
+## 2026-12-10 — Issue #18 closed: delta-rule memory written per token cannot be a large memory
+
+Issue: https://github.com/Necr0x0Der/memWMLM/issues/18 (discussion; experiments in #6, #19, #22). Its question: how to overcome write interference, the capacity of one associative state and the mismatch between statement keys and question queries.
+
+- **Interference and capacity (#6, #19):** with the gold passage in the read state, EM falls from about 55 (one passage per state) to below 15 (65 or more). Small states remove the loss only if the right state is read.
+- **The two failure modes are separable** (the sub-question of #18): routing and the read are separate losses. Grouping by concept was no better than random grouping, and BM25 routed better than keys built on Qwen's representations.
+- **Size:** any per-token memory is the wrong unit: 4 KB per token for one hidden vector, 112 KB for K/V of all layers, 14.7 MB per delta state. A memory has to be per passage, per fact or coarser; raw tokens belong in a cold store. Any proposal states a memory budget and is compared with text + BM25 at equal bytes.
+- **Not tested:** one matrix holding per-passage records (capacity about the key dimension; needs trained, nearly orthogonal keys, while frozen Qwen keys have an effective rank of about 18). The plan was fidelity → storage → addressing. Fidelity (#22) found a compact record read as a pointer into the weights, so the storage test was not run.
+- **Key/query mismatch:** not resolved; whether a trained passage-level writer produces keys that questions match is open.
+
+**Decision (forward):** close #18 and do not use the delta rule as a token-level memory. Per-passage records continue in #24 (a record that carries content); storing them in one matrix waits for such a record.

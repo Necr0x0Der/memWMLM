@@ -363,3 +363,18 @@ Issue: https://github.com/Necr0x0Der/memWMLM/issues/18 (discussion; experiments 
 - **Key/query mismatch:** not resolved; whether a trained passage-level writer produces keys that questions match is open.
 
 **Decision (forward):** close #18 and do not use the delta rule as a token-level memory. Per-passage records continue in #24 (a record that carries content); storing them in one matrix waits for such a record.
+
+## 2026-12-10 — Issue #24 (interim): a per-token memory read by a frozen Qwen follows swapped content; a gap to the matched text control remains
+
+Issue: https://github.com/Necr0x0Der/memWMLM/issues/24 (follow-up of #22: a record that carries content, not a pointer). Experiments: `experiments/issue-24-sidecar-comparison/`; results in https://github.com/Necr0x0Der/memWMLM/issues/24#issuecomment-7591449290. Qwen3-1.7B frozen; counterfactual dataset from TriviaQA: each passage has the original, a same-type swap and a nonsense swap (answer categories labelled by Qwen3-4B); eval = the 1,024 banks-v2 passages, swaps never seen in training. Follow = the swapped answer is named. Single seed.
+
+- **Frozen Qwen, passage as text:** follow 38.5% (same type) / 28.0% (nonsense) for 1.7B; for 4B the instruction matters ("fictional world" framing: about 52% / 44% on the context-correct subset). Text + LoRA trained on originals: EM 78.5, follow 53 / 35.
+- **Trained on the counterfactual mix** (batches of several versions of one passage), the original answer under a swap falls to about 0% for every model:
+  - text + LoRA r16, all 28 layers: follow 92.9 / 95.1, EM on originals 75.8;
+  - text + LoRA r8, layers 0–3 (the shape of the sidecar's application LoRA): 87.6 / 87.7, EM 70.8;
+  - per-token sidecar (`FrozenQwenWithMemory`, repro init, 20k + 36k steps): 81.0 / 85.6, EM 60.3; a further 40k steps at the same lr gave no gain.
+- **Sidecar − matched control:** equal on nonsense swaps (−2.1 [−4.5, +0.4]); behind on same-type swaps (−6.6 [−9.4, −4.0]) and on original passages (−10.5 [−13.6, −7.6]).
+- The #22 record follows a swap in 4% (banks-v2 swaps, SQuAD-trained); the same sidecar trained on SQuAD, 24%. The pointer behaviour of #22 is a property of that record and reader, not of a frozen base.
+- Cost: ≈ 1.1 MB per 43-token passage, 445 M trained parameters; by the #18 decision a per-token memory is not a candidate design, only a reference for what a frozen 1.7B reaches when memory keeps every token.
+
+**Decision (forward, open):** use the sidecar as the reference and test compression inside it (m latent queries over the per-token cells, readers unchanged): EM and follow as functions of m and bytes per record. The counterfactual follow rate is the content-use measure for #24 and #25. Not established: whether the remaining gap comes from the read placement (blocks 0–3 only) or from training (no lr decay, no regularisation search, validation not clean of training answers); whether repro pre-training is needed (the scratch run did not converge).

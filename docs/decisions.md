@@ -331,3 +331,23 @@ Issue: https://github.com/Necr0x0Der/memWMLM/issues/22 (first part of #18: recor
 - The null and shuffled record controls do not separate reading the content from pointing; the swapped-answer passage does.
 
 **Decision (forward, open):** the next step of #18 (storage test) is not taken. First, writer and reader have to be made to use the record's content; this needs a change of architecture or training protocol, to be discussed in #22 / #18. Single seed; Qwen3-1.7B only; no hyperparameter search.
+
+## 2026-12-10 — Issue #12 (Direction C): frozen hidden states as world state, decodable only in a familiar form
+
+Issue: https://github.com/Necr0x0Der/memWMLM/issues/12. Experiments: `experiments/issue-12-hidden-state-probes/` (`RESULTS.md` and the `RESULTS.md` of its sub-experiments). Synthetic spatial situations (rooms, people, left/right), 24 layouts (4 test layouts).
+
+- **Linear probes (frozen Qwen3-1.7B, situation only):** with facts in canonical order the spatial state is decodable (macro 93.0%, exact state 72.1%); with the same facts permuted it is not (48.4% / 9.6%, at the random reference, also with probes trained on permuted inputs).
+- **Question-conditioned states:** how readable a relation is depends on the concrete question; a general instruction to prepare the state ("think about who is where") gives no gain over neutral continuations (−0.94 points [−2.88, +0.40]).
+- **Source-free pilot (Qwen3-4B, situation vector → 4-slot adapter, source removed):** 55.1% vs 47.6% balanced accuracy for the question alone; all seven answers right in 4 of 96 situations; no swap, null or oracle controls.
+
+**Decision (forward):** the series ends here. Not established: a stable, order-invariant or causally used world state in frozen hidden states. The features look like a trace of the text's surface form from which the state is assembled at question time; the experiments cannot tell this apart from a state that the tested readouts miss. Continued in #20.
+
+## 2026-12-10 — Issue #20 (Direction C): auxiliary state supervision with LoRA does not give a causally used state; protocol did not test the comparison
+
+Issue: https://github.com/Necr0x0Der/memWMLM/issues/20. Experiment and tables: `experiments/issue-20-content-supervision/` (`README.md`, `RESULTS.md`; PR #27). Qwen3-4B frozen, rank-8 q/v LoRA trained on generated stories: LoRA-only (next-token) vs Aux (next-token + decoder of entity states and events from the sentence-end vector after block 31). Seed 0 only; the question prompt was changed after `test_combined` had been inspected, so test numbers are exploratory; general-text NLL not measured.
+
+- **The primary comparison (Aux − LoRA swap effect at block 31) is not interpretable:** with either adapter clean two-choice accuracy on `test_combined` falls from 98.05% (base) to 36.0% / 32.8%, with a strong bias toward one answer letter. The protocol's own condition that clean answers stay interpretable is not met. Measured effect −0.002 [−0.009, +0.005].
+- **Base model:** replacing the last story token's vector after block 31 with the counterfactual story's vector changes no answer; after block 17 it shifts the margin toward the donor but flips 20 of 1,961 answers. The story stays in context, so Qwen can read it again at question time.
+- **Aux decoder:** exact final state 79.8% (validation) and 91.7% (new names), 0% on the held-out event composition, where the transferred object's room is right in 1 of 1,000 stories (815 times it gives the object's initial room). Decodable for trained compositions, does not generalize to a new one; whether the state is missing or the decoder fails to read it is not separated.
+
+**Decision (forward):** close #20 without further runs. Reusable: the story generator with the world state after each sentence, counterfactual pairs, and held-out name and composition splits. Together with #12: frozen-model probes and adapters do not settle Direction C. *Proposed, not decided:* test its question (an auxiliary content objective vs next-token only) in the from-scratch testbed of #25, measured by the follow rate on swapped content (#24) and on held-out compositions.

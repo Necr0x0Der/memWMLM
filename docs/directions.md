@@ -120,6 +120,12 @@ Initial experiments inside this direction:
   positional selection that softmax attention gives, and Qwen relies on
   an attention sink inside the memory. Next candidate: routing plus a
   small per-passage softmax store (a hybrid);*
+- *Status (2026-12-10), #18, #19, #22, #24:* delta-rule memory written per
+  token is closed as a large memory: interference grows with the passages in
+  one state, and any per-token memory is too large (see `decisions.md`). Open:
+  one record per passage. A compact record was read as a pointer into the
+  weights (#22); #24 tests what makes a record carry content. Storing such
+  records in one matrix has not been tested.
 - RAG/full-context baselines with matched corpus, top-k, and prompt.
 
 Important caveats:

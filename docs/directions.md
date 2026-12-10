@@ -173,6 +173,12 @@ Related observations:
   extension is a **gated predictive autoencoder**: keep reconstruction loss but
   gate it, so the model learns content state rather than only predictive features.
   This idea is not yet documented or tested in the repository.
+- *Status (2026-12-10), #12 and #20:* on frozen Qwen a world state is
+  decodable only in a familiar form (canonical fact order; trained event
+  compositions) and was not shown to be causally used. Neither probes nor
+  LoRA with an auxiliary state decoder settle the question; the minimal
+  intervention below (a small model trained with a content objective) has not
+  been run. See `decisions.md`.
 
 Direction C is connected to A and B:
 

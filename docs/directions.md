@@ -173,12 +173,17 @@ Related observations:
   extension is a **gated predictive autoencoder**: keep reconstruction loss but
   gate it, so the model learns content state rather than only predictive features.
   This idea is not yet documented or tested in the repository.
-- *Status (2026-12-10), #12 and #20:* on frozen Qwen a world state is
-  decodable only in a familiar form (canonical fact order; trained event
-  compositions) and was not shown to be causally used. Neither probes nor
-  LoRA with an auxiliary state decoder settle the question; the minimal
-  intervention below (a small model trained with a content objective) has not
-  been run. See `decisions.md`.
+- External: [Plato's Key](https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key)
+  (Hazy Research, 2026-11-25). A rotated subject-token vector transfers factual
+  recall between LLMs (median 41% vs 55% self-swap), but only at layers found
+  by transfer, not by representational similarity (4.5%); what transfers is a
+  retrieval key into the recipient's weights. The authors read it as support
+  for PRH; here it is read as support for the critique above.
+- *Status (2026-12-10):* the diagnostic part of C is closed (#12, #20, the
+  work above): on frozen Qwen a world state is decodable only in a familiar
+  form and was not shown to be causally used. Open is the constructive part:
+  training content representations that memory can carry (the minimal
+  intervention below, not run). See `decisions.md`.
 
 Direction C is connected to A and B:
 

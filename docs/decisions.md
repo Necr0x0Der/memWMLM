@@ -340,7 +340,7 @@ Issue: https://github.com/Necr0x0Der/memWMLM/issues/12. Experiments: `experiment
 - **Question-conditioned states:** how readable a relation is depends on the concrete question; a general instruction to prepare the state ("think about who is where") gives no gain over neutral continuations (−0.94 points [−2.88, +0.40]).
 - **Source-free pilot (Qwen3-4B, situation vector → 4-slot adapter, source removed):** 55.1% vs 47.6% balanced accuracy for the question alone; all seven answers right in 4 of 96 situations; no swap, null or oracle controls.
 
-**Decision (forward):** the series ends here. Not established: a stable, order-invariant or causally used world state in frozen hidden states. The features look like a trace of the text's surface form from which the state is assembled at question time; the experiments cannot tell this apart from a state that the tested readouts miss. Continued in #20.
+**Decision (forward):** the series ends here. Not established: a stable, order-invariant or causally used world state in frozen hidden states. The features look like a trace of the text's surface form from which the state is assembled at question time; the experiments cannot tell this apart from a state that the tested readouts miss. Continued in #20. Closed 2026-12-10 together with #20; the maintainer cites [Plato's Key](https://hazyresearch.stanford.edu/blog/2026-11-25-platos-key) (cross-model transfer of a subject-token retrieval key works only at behaviourally found layers, not at the most similar ones) as external support, and no further work to prove the thesis is planned.
 
 ## 2026-12-10 — Issue #20 (Direction C): auxiliary state supervision with LoRA does not give a causally used state; protocol did not test the comparison
 

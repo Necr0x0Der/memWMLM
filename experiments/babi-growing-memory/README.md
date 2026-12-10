@@ -188,3 +188,18 @@ generation, checkpoint resume and evaluation. `run.py` is ready for the QA1
 pilot on the user's GPU machine. Official-data training results, indexed
 retrieval, explicit updates, growth evaluation and cross-task transfer are
 pending. Training evidence for reliable sentence compression is still required.
+
+## Protocol amendment: full-data four-vector pilot (2026-12-10)
+
+`qa1-full-v4-10k.json` trains fresh sidecar weights on the full QA1 training
+split for 10,000 optimizer steps, with four vectors per sentence and seed 42.
+All other settings match `qa1-overfit32-v4.json`. This pilot tests whether more
+varied training and a longer budget improve held-out answer accuracy and
+content fidelity; it does not isolate those two factors. Select `best.pt` by
+validation CE and evaluate the full validation split using all six existing
+conditions. Primary readouts are original-memory and counterfactual-memory
+exact match, interpreted against null/shuffled and full-context controls.
+Training-fit gains alone do not establish success. Official test results from
+the earlier pilot have already been inspected; this is exploratory work.
+No new training or evaluation has been run locally for this configuration.
+See RUNBOOK section 12 for launch, evaluation and resume commands.

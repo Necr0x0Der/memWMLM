@@ -380,6 +380,51 @@ Each new output directory must be unused. If interrupted during training,
 resume with the relevant `last.pt` and the original training output directory
 as in step 8. The saved config restores both vector count and training subset.
 
+## 12. Four vectors on the full training split: 10,000 steps
+
+Run from the repository root with the existing virtual environment and prepared
+QA1 data. This starts fresh sidecar weights with Qwen3-1.7B, four vectors per
+sentence, width 1024, seed 42, and all 1800 training histories in the original
+prepared split (`train_episodes: 0` means all). It does not resume the 32-history
+checkpoint. One randomly sampled history is processed per optimizer step.
+
+```bash
+.venv/bin/python experiments/babi-growing-memory/run.py train \
+  --config experiments/babi-growing-memory/qa1-full-v4-10k.json \
+  --data-dir runs/babi-growing-memory/data-qa1-seed42 \
+  --output runs/babi-growing-memory/qa1-full-v4-10k-seed42 \
+  --device cuda
+```
+
+Validation CE is measured every 100 steps on the fixed 32 validation histories.
+`best.pt` selects the lowest validation CE; `last.pt` saves the latest step.
+After training, evaluate generated answers on the entire validation split,
+including original, counterfactual, null, shuffled and full-context conditions:
+
+```bash
+.venv/bin/python experiments/babi-growing-memory/run.py evaluate \
+  --checkpoint runs/babi-growing-memory/qa1-full-v4-10k-seed42/best.pt \
+  --data-dir runs/babi-growing-memory/data-qa1-seed42 \
+  --split validation --limit 0 \
+  --output runs/babi-growing-memory/qa1-full-v4-10k-seed42-validation \
+  --device cuda
+```
+
+If training is interrupted, resume in the same output directory:
+
+```bash
+.venv/bin/python experiments/babi-growing-memory/run.py train \
+  --config experiments/babi-growing-memory/qa1-full-v4-10k.json \
+  --resume runs/babi-growing-memory/qa1-full-v4-10k-seed42/last.pt \
+  --data-dir runs/babi-growing-memory/data-qa1-seed42 \
+  --output runs/babi-growing-memory/qa1-full-v4-10k-seed42 \
+  --device cuda
+```
+
+The budget is 10,000 total steps, including steps completed before resuming.
+This changes both data diversity and training duration relative to overfit32;
+it is not an isolated comparison of training duration or vector count.
+
 ## Further implementation queue
 
 | Stage | Required entry point and verification |

@@ -126,6 +126,17 @@ Initial experiments inside this direction:
   one record per passage. A compact record was read as a pointer into the
   weights (#22); #24 tests what makes a record carry content. Storing such
   records in one matrix has not been tested.
+- *Status (2026-12-11), #24 closed:* the pointer behaviour of #22 came mainly
+  from the training signal. Trained with swapped facts, a frozen Qwen3-1.7B
+  follows unseen swaps through a 64 KB passage record (74 / 81%) and through
+  a per-token memory (81 / 86%), almost never answering from the weights.
+  Such training teaches extraction from the given passage, so the follow
+  rate overstates reading; on original passages the record trails (EM 45 vs
+  60, text + LoRA of the same shape 71). With a frozen base it is hard to
+  separate the memory's limits from Qwen's limited ability to use a new
+  memory after limited training; how to organise such memory at scale is
+  still open, so moving to training from scratch (#25) is not yet a settled
+  step.
 - RAG/full-context baselines with matched corpus, top-k, and prompt.
 
 Important caveats:

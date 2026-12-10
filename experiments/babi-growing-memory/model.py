@@ -51,6 +51,21 @@ def append_record(memory, record):
     )
 
 
+def supporting_memory(memory, record_indices, vectors_per_sentence):
+    """Oracle selection of existing pairs, without re-encoding or renumbering."""
+    count = memory.keys.shape[1]
+    if vectors_per_sentence < 1 or count % vectors_per_sentence:
+        raise ValueError("Invalid sentence-memory shape")
+    indices = sorted(set(record_indices))
+    if not indices or any(i < 0 or i >= count // vectors_per_sentence for i in indices):
+        raise ValueError("Supporting records must exist in the visible memory")
+    positions = torch.tensor([i * vectors_per_sentence + j for i in indices
+                              for j in range(vectors_per_sentence)], device=memory.keys.device)
+    return MemoryState(memory.keys.index_select(1, positions),
+                       memory.values.index_select(1, positions),
+                       None if memory.mask is None else memory.mask.index_select(1, positions))
+
+
 class SentenceMemoryQwen(FrozenQwenWithMemory):
     def __init__(self, qwen, width=1024, heads=8, injection_indices=(0, 1, 2, 3), gate_bias=-2.0,
                  vectors_per_sentence=1):

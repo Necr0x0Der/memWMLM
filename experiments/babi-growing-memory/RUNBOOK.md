@@ -442,5 +442,32 @@ Training on tasks beyond QA1 needs task-appropriate prompts and controls.
 ## Verification status
 
 CPU verification uses small fixtures and tiny random Qwen weights. Full-scale
-training and model-quality evaluation run on the user's GPU machine. The
-repository contains no measured Qwen3-1.7B result for this experiment yet.
+training and model-quality evaluation run on the user's GPU machine. GPU results are stored in the corresponding run directories; CPU tests verify
+implementation behavior, not model quality.
+
+## 13. Oracle supporting-record diagnostic
+
+Reuse a trained checkpoint; no training is needed. Write each story normally,
+then compare full memory against only the gold supporting sentence's existing
+key/value pairs. Original order encodings are preserved; source text is never
+added to the answer prompt. `--oracle-support` runs two conditions instead of
+the usual six. For the full test split this means 2,000 answer generations.
+
+```bash
+.venv/bin/python experiments/babi-growing-memory/run.py evaluate \
+  --checkpoint runs/babi-growing-memory/qa1-full-v4-10k-seed42/best.pt \
+  --data-dir runs/babi-growing-memory/data-qa1-seed42 \
+  --split test --limit 0 --oracle-support \
+  --output runs/babi-growing-memory/qa1-full-v4-10k-seed42-test-oracle \
+  --device cuda
+```
+
+Compare `original_memory` and `oracle_support_memory` in `report.json`.
+`records` remains the number of sentences in the visible story; `read_records`,
+`memory_vectors`, and `memory_bytes` describe the actual memory read in this
+mode. The original prediction should match the ordinary evaluation for the
+same checkpoint, split and decoding settings. A large gain implicates selection
+or interference among records. A low oracle score motivates investigation of
+the writer/reader channel, but is not proof of lost information: oracle filtering
+changes the reader's input distribution. Gold supports are privileged labels;
+this is a diagnostic, not deployable accuracy or evidence of learned retrieval.

@@ -11,7 +11,8 @@ import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
 import run
-from model import SentenceMemoryQwen, answer_loss, episode_questions, generate_answer, prompt_ids
+from model import SentenceMemoryQwen, answer_loss, episode_questions, generate_answer, prompt_ids, supporting_memory
+from memwmlm.memory.embedding_memory import MemoryState
 from prepare import prepare
 
 
@@ -47,6 +48,21 @@ STORY = (
 
 
 class ModelTests(unittest.TestCase):
+    def test_oracle_preserves_pairs_positions_and_mask(self):
+        keys = torch.arange(24).reshape(1, 12, 2).float()
+        values = keys + 100
+        mask = torch.zeros(1, 12, dtype=torch.bool)
+        mask[:, 9] = True
+        memory = MemoryState(keys, values, mask)
+        selected = supporting_memory(memory, [2, 0], 4)
+        positions = [0, 1, 2, 3, 8, 9, 10, 11]
+        self.assertTrue(torch.equal(selected.keys, keys[:, positions]))
+        self.assertTrue(torch.equal(selected.values, values[:, positions]))
+        self.assertTrue(torch.equal(selected.mask, mask[:, positions]))
+        for invalid in ([], [-1], [3]):
+            with self.assertRaises(ValueError):
+                supporting_memory(memory, invalid, 4)
+
     def setUp(self):
         torch.set_num_threads(1)
         torch.manual_seed(42)
@@ -194,6 +210,10 @@ class ModelTests(unittest.TestCase):
                 evaluate_args = argparse.Namespace(checkpoint=output / "best.pt", data_dir=data,
                     split="test", output=root / "evaluation", device="cpu", limit=2)
                 run.evaluate(evaluate_args)
+                evaluate_args.oracle_support = True
+                evaluate_args.output = root / "oracle-evaluation"
+                run.evaluate(evaluate_args)
+                evaluate_args.oracle_support = False
                 evaluate_args.split = "train"
                 evaluate_args.limit = 0
                 evaluate_args.output = root / "train-evaluation"
@@ -203,6 +223,15 @@ class ModelTests(unittest.TestCase):
             self.assertEqual(report["metrics"]["shuffled_memory"]["count"], 4)
             self.assertEqual(report["metrics"]["counterfactual_memory"]["count"], 4)
             self.assertEqual(report["skipped_shuffles"], 0)
+            oracle_report = json.loads((root / "oracle-evaluation/report.json").read_text())
+            self.assertEqual(set(oracle_report["metrics"]), {"original_memory", "oracle_support_memory"})
+            self.assertEqual(oracle_report["metrics"]["oracle_support_memory"]["count"], 4)
+            oracle_rows = [json.loads(line) for line in (root / "oracle-evaluation/predictions.jsonl").read_text().splitlines()]
+            original_rows = [json.loads(line) for line in (root / "evaluation/predictions.jsonl").read_text().splitlines()]
+            self.assertEqual([x["prediction"] for x in oracle_rows if x["condition"] == "original_memory"],
+                             [x["prediction"] for x in original_rows if x["condition"] == "original_memory"])
+            self.assertTrue(all(x["memory_vectors"] == 4 and x["read_records"] == 1
+                                for x in oracle_rows if x["condition"] == "oracle_support_memory"))
             train_report = json.loads((root / "train-evaluation/report.json").read_text())
             self.assertEqual(train_report["episodes"], 2)
             predictions = [json.loads(line) for line in (root / "train-evaluation/predictions.jsonl").read_text().splitlines()]

@@ -203,3 +203,17 @@ Training-fit gains alone do not establish success. Official test results from
 the earlier pilot have already been inspected; this is exploratory work.
 No new training or evaluation has been run locally for this configuration.
 See RUNBOOK section 12 for launch, evaluation and resume commands.
+
+## Protocol amendment: oracle supporting-record diagnostic
+
+After observing 47% original-memory test EM in the full-data four-vector run,
+compare that same checkpoint on the same questions with full memory versus gold
+supporting-record memory. Both conditions use exactly the same normally encoded
+story; select stored pairs by zero-based `supporting_record_indices`, preserving
+their position encodings. Do not retrain or provide source text to the answer
+pass. Report paired exact match, actual read size, checkpoint hash and evaluation
+source hashes. This post-hoc diagnostic asks whether filtering irrelevant records
+helps; it is not an unbiased test result or a definitive separation of writer and
+reader errors. Runbook section 13 gives the GPU command. Null/shuffle and
+full-context controls remain in the preceding ordinary evaluation; this mode
+only reruns original memory and oracle memory.

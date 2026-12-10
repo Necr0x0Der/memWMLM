@@ -13,7 +13,7 @@ from pathlib import Path
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from model import SentenceMemoryQwen, answer_loss, episode_questions, generate_answer
+from model import SentenceMemoryQwen, answer_loss, episode_questions, generate_answer, supporting_memory
 
 
 def digest(path):
@@ -222,6 +222,7 @@ def normalized(text):
 
 @torch.no_grad()
 def evaluate(args):
+    oracle = getattr(args, "oracle_support", False)
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=False)
     config = checkpoint["config"]
     if digest(args.data_dir / "manifest.json") != checkpoint["manifest_sha256"]:
@@ -247,11 +248,17 @@ def evaluate(args):
     with (args.output / "predictions.jsonl").open("w") as stream:
         for episode in episodes:
             original_answers = {event["event_id"]: event["answer"] for event in episode["events"] if event["type"] == "question"}
-            for variant, data in (("original", episode), ("counterfactual", counterfactual(episode))):
+            variants = (("original", episode),) if oracle else (("original", episode), ("counterfactual", counterfactual(episode)))
+            for variant, data in variants:
                 for event, memory, story in episode_questions(model, tokenizer, data, config["source_window"]):
                     conditions = [(variant + "_memory", memory, None, None),
                                   (variant + "_full_context", None, story, None)]
-                    if variant == "original":
+                    if oracle:
+                        selected = supporting_memory(memory, event["supporting_record_indices"],
+                                                     config.get("vectors_per_sentence", 1))
+                        conditions = [("original_memory", memory, None, None),
+                                      ("oracle_support_memory", selected, None, None)]
+                    elif variant == "original":
                         conditions.append(("null_memory", None, None, None))
                         donor = next(((item, event_id) for item, event_id in donors[event["visible_record_count"]]
                                       if item["episode_id"] != episode["episode_id"]), None)
@@ -274,6 +281,12 @@ def evaluate(args):
                                "records": event["visible_record_count"],
                                "memory_vectors": memory.keys.shape[1],
                                "memory_bytes": memory.keys.numel() * memory.keys.element_size() + memory.values.numel() * memory.values.element_size()}
+                        if oracle:
+                            row["supporting_record_indices"] = event["supporting_record_indices"]
+                            row["memory_vectors"] = state.keys.shape[1]
+                            row["memory_bytes"] = (state.keys.numel() * state.keys.element_size()
+                                                   + state.values.numel() * state.values.element_size())
+                            row["read_records"] = state.keys.shape[1] // config.get("vectors_per_sentence", 1)
                         stream.write(json.dumps(row) + "\n")
                 stream.flush()
             print(json.dumps({"evaluated_episode": episode["episode_id"]}), flush=True)
@@ -284,6 +297,10 @@ def evaluate(args):
               "split": args.split, "episodes": len(episodes), "seed": config["seed"],
               "manifest_sha256": checkpoint["manifest_sha256"], "config": config,
               "shuffle_protocol": "first foreign episode in seeded order, matched visible record count; answer marginal not guaranteed"}
+    if oracle:
+        report["shuffle_protocol"] = None
+        report["diagnostic"] = "oracle_support: gold supporting records only versus full original memory; identical encoding and stored positions; privileged retrieval, not deployable accuracy"
+        report["source_hashes"] = {name: digest(Path(__file__).with_name(name)) for name in ("run.py", "model.py")}
     (args.output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2))
     model.close()
@@ -304,6 +321,8 @@ def main():
             command.add_argument("--checkpoint", type=Path, required=True)
             command.add_argument("--split", choices=("train", "validation", "test"), default="validation")
             command.add_argument("--limit", type=int, default=0, help="0 evaluates the entire split")
+            command.add_argument("--oracle-support", action="store_true",
+                                 help="Diagnostic only: compare full memory with gold supporting records; two conditions")
     args = parser.parse_args()
     if args.command == "evaluate" and args.limit < 0:
         parser.error("--limit must be nonnegative")

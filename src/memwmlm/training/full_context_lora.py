@@ -58,9 +58,11 @@ def make_full_context_batch(
 
 
 class FullContextLoRA(nn.Module):
-    """Freeze the complete base and adapt q_proj/o_proj in the final N blocks."""
+    """Freeze the complete base and adapt q_proj/o_proj in the final N blocks (or the first N with from_start)."""
 
-    def __init__(self, base: nn.Module, rank: int, alpha: float, dropout: float, layers: int):
+    def __init__(
+        self, base: nn.Module, rank: int, alpha: float, dropout: float, layers: int, from_start: bool = False
+    ):
         super().__init__()
         if rank <= 0 or alpha <= 0 or not 0 <= dropout < 1:
             raise ValueError("LoRA requires rank > 0, alpha > 0 and dropout in [0, 1)")
@@ -69,7 +71,9 @@ class FullContextLoRA(nn.Module):
             raise ValueError(f"layers must be in [1, {len(blocks)}]")
         self.base = base
         self.rank, self.alpha, self.dropout, self.layers = rank, alpha, dropout, layers
-        self.target_layer_indices = tuple(range(len(blocks) - layers, len(blocks)))
+        self.from_start = from_start
+        first = 0 if from_start else len(blocks) - layers
+        self.target_layer_indices = tuple(range(first, first + layers))
         for parameter in base.parameters():
             parameter.requires_grad_(False)
         self.adapters: list[ToggleableLoRALinear] = []

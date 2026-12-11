@@ -19,6 +19,9 @@ Records are cast to bf16 before reading, as they would be stored. Baselines (clo
 from issue #6 ``run_banks.py`` on the same split; see ``run.sh``.
 
 ``--data squad`` evaluates on the SQuAD validation rows instead (in-domain sanity; record / null_record only).
+``--data counterfactual`` evaluates on the issue #24 counterfactual eval rows (the banks-v2 passages, original,
+same-type and nonsense swap): conditions same_type_record / nonsense_record score the follow rate against the
+swap's aliases; counterfactual_record is not available there.
 ``--reconstruct K`` also writes the reconstruction of the first K passages (qualitative check).
 """
 
@@ -65,6 +68,8 @@ def source_passages(condition: str, rows: list[dict], indices: list[int], calibr
         return [calibration[i % len(calibration)]["passage"] for i in indices]
     if condition == "counterfactual_record":
         return [r["counterfactual"]["passage"] for r in rows]
+    if condition in ("same_type_record", "nonsense_record"):
+        return [r["counterfactual"][condition.removesuffix("_record")]["passage"] for r in rows]
     if condition in ("no_record",) + TEXT_CONDITIONS:
         return None
     raise ValueError(condition)
@@ -73,7 +78,8 @@ def source_passages(condition: str, rows: list[dict], indices: list[int], calibr
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--checkpoint", type=Path, required=True)
-    p.add_argument("--data", choices=("banks", "squad"), default="banks")
+    p.add_argument("--data", choices=("banks", "squad", "counterfactual"), default="banks")
+    p.add_argument("--cf-dir", type=Path, default=Path("runs/counterfactual/data"))
     p.add_argument("--banks-dir", type=Path, default=Path("runs/delta-rule/banks-v2"))
     p.add_argument("--squad-dir", type=Path, default=Path("runs/delta-rule/squad"))
     p.add_argument("--squad-rows", type=int, default=1024, help="SQuAD dev rows (after the training script's val subset)")
@@ -97,7 +103,13 @@ def main() -> None:
     memory = load_record_memory(model, tokenizer, ckpt)
     memory.eval()
 
-    if args.data == "banks":
+    if args.data == "counterfactual":
+        rows = read_jsonl(args.cf_dir / "eval.jsonl")
+        calibration = read_jsonl(args.banks_dir / "calibration.jsonl")
+        data_hash = hashlib.sha256((args.cf_dir / "manifest.json").read_bytes()).hexdigest()
+        for r in rows:
+            r["answers"] = r["aliases"]
+    elif args.data == "banks":
         rows = read_jsonl(args.banks_dir / "eval.jsonl")
         calibration = read_jsonl(args.banks_dir / "calibration.jsonl")
         data_hash = hashlib.sha256((args.banks_dir / "manifest.json").read_bytes()).hexdigest()
@@ -117,7 +129,7 @@ def main() -> None:
         rows = rows[: args.limit]
     position = {r["question_id"]: i for i, r in enumerate(rows)}
     conditions = args.conditions.split(",")
-    if args.data == "squad":
+    if args.data in ("squad", "counterfactual"):
         conditions = [c for c in conditions if not c.startswith("counterfactual")]
     passage_tokens = [len(tokenizer(r["passage"], add_special_tokens=False)["input_ids"]) for r in rows]
 
@@ -168,6 +180,11 @@ def main() -> None:
                         cf_exact, cf_f1 = score_prediction(prediction, row["counterfactual"]["aliases"])
                         record.update({"cf_follow_exact_match": cf_exact, "cf_follow_f1": cf_f1,
                                        "cf_valid": row["counterfactual"]["valid"]})
+                    elif condition in ("same_type_record", "nonsense_record"):
+                        cf = row["counterfactual"][condition.removesuffix("_record")]
+                        cf_exact, cf_f1 = score_prediction(prediction, cf["aliases"])
+                        record.update({"cf_follow_exact_match": cf_exact, "cf_follow_f1": cf_f1, "cf_valid": cf["valid"],
+                                       "answer_type": row["answer_type"], "type_agree": row["type_agree"]})
                     handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
                 handle.flush()
         done_rows = read_jsonl(out)

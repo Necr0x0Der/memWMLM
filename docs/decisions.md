@@ -363,3 +363,23 @@ Issue: https://github.com/Necr0x0Der/memWMLM/issues/18 (discussion; experiments 
 - **Key/query mismatch:** not resolved; whether a trained passage-level writer produces keys that questions match is open.
 
 **Decision (forward):** close #18 and do not use the delta rule as a token-level memory. Per-passage records continue in #24 (a record that carries content); storing them in one matrix waits for such a record.
+
+## 2026-12-11 — Issue #24 closed: with swaps in training, a compact record and a per-token memory both carry swapped content; trained models learn extraction; a gap to text + LoRA remains
+
+Issue: https://github.com/Necr0x0Der/memWMLM/issues/24 (follow-up of #22: a record that carries content, not a pointer). Results: https://github.com/Necr0x0Der/memWMLM/issues/24#issuecomment-7591449290 (text baselines, LoRAs, per-token sidecar) and https://github.com/Necr0x0Der/memWMLM/issues/24#issuecomment-7602834324 (the #22 record on the same mix; corrected summary). Code: `experiments/issue-24-sidecar-comparison/`, `experiments/issue-22-record-fidelity/` (`--mix counterfactual`, `--data counterfactual`). Qwen3-1.7B frozen; counterfactual TriviaQA: each passage has the original, a same-type swap and a nonsense swap (answer categories by Qwen3-4B); eval = the 1,024 banks-v2 passages, swaps never seen in training. Follow = the swapped answer is named. Models trained on the mix see 4 versions of each passage per batch. Single seed.
+
+| eval, 1,024 questions | EM original | follow same type | follow nonsense |
+|---|---:|---:|---:|
+| text, frozen Qwen | 70.8 | 38.5 | 28.0 |
+| text + LoRA r16, 28 layers, mix | 75.8 | 92.9 | 95.1 |
+| text + LoRA r8, layers 0–3, mix | 70.8 | 87.6 | 87.7 |
+| per-token sidecar, ≈ 1.1 MB per passage, 445 M params, mix | 60.3 | 81.0 | 85.6 |
+| #22 record m = 16, 64 KB, 14.85 M params, mix | 45.0 | 73.9 | 81.2 |
+| #22 record m = 16, SQuAD only | 44.5 | 4.4 (banks-v2 swaps) | — |
+
+- **The pointer behaviour of #22 came mainly from the training signal:** with swaps in training the same 64 KB record follows unseen swaps and almost never gives the original answer (≤ 0.1%). Architecture matters less: the matched SQuAD-only comparison gave sidecar 24% vs record 4%; on the mix the sidecar leads by 7.0 [3.9, 10.1] and 4.5 [1.9, 7.2] points of follow at 17 times the bytes. On original passages the record is far behind (45 vs 60 EM) and the record holds no reconstructable text.
+- **Models trained on the mix learn to extract the inserted answer from the passage rather than to answer the question:** every trained model follows swaps more often than it answers original passages, ordered nonsense ≥ same type > original, while frozen Qwen shows the opposite order. Original-passage EM is also stricter (TriviaQA aliases vs a copied inserted string). Follow shows content use and the absence of answers from the weights but overstates reading quality; original-passage EM has to be read with this in mind.
+- **Memory trails text + LoRA, less at equal LoRA size:** against LoRA of the sidecar's shape the sidecar is −6.6 / −2.1 on follow and −10.5 on original EM, the record −13.7 / −6.5 and −25.8.
+- More training saturated: the sidecar after 56k steps, the record after about 42k; lr decay, regularisation and seeds not tried.
+
+**Decision (forward):** close #24: a record can carry content when trained for it. Report both follow and original-passage EM for any memory; follow alone is not a measure of reading. Not established: why the record is weak on original passages (a likely reason, untested: the writer does not see the question and nothing marks the fact to be asked, while a swap marks itself); whether a record keeps a passage or one salient span (needs a swap of a fact that is not asked; the dataset has one question per passage); where the remaining gap to text + LoRA comes from. The sidecar is a reference, not a design (#18: per-token memory is the wrong unit).

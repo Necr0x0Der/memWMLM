@@ -41,6 +41,17 @@ def read_jsonl(path: Path) -> list[dict]:
     return [json.loads(line) for line in path.read_text(encoding="utf-8").split("\n") if line]
 
 
+VERSIONS = ("original", "same_type", "nonsense")
+
+
+def version_row(row: dict, version: str) -> dict:
+    """The row with one passage version of the issue #24 data: that passage and the answer written in it."""
+    if version == "original":
+        return row
+    cf = row["counterfactual"][version]
+    return {**row, "passage": cf["passage"], "answer_surface": cf["answer_surface"]}
+
+
 def git(*cmd: str) -> str:
     r = subprocess.run(["git", *cmd], capture_output=True, text=True, check=False)
     return r.stdout.strip()
@@ -89,6 +100,10 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data", type=Path, default=Path("runs/delta-rule/squad"),
                    help="output dir of issue-6 prepare_squad.py (train.jsonl, val.jsonl, manifest.json)")
+    p.add_argument("--mix", choices=("plain", "counterfactual"), default="plain",
+                   help="counterfactual: issue #24 data (--data runs/counterfactual/data); a batch is batch_size / 4 "
+                        "passages x 4 versions (original, 2 same-type, 1 nonsense swap), as in issue-24 train.py; "
+                        "selection = mean val CE_answer over the three versions")
     p.add_argument("--memory-tokens", type=int, required=True, help="m, vectors per record")
     p.add_argument("--lora-rank", type=int, default=16)
     p.add_argument("--lora-alpha", type=float, default=32.0)
@@ -138,12 +153,40 @@ def main() -> None:
             lora.down.weight.requires_grad_(False)
             lora.up.weight.requires_grad_(False)
     select_key = "ce_qa" if args.lambda_qa > 0 else "ce_rec"
+    if args.mix == "counterfactual":
+        if args.lambda_qa <= 0:
+            raise SystemExit("--mix counterfactual needs the answer loss")
+        select_key = "select"
 
     train = read_jsonl(args.data / "train.jsonl")
     val = read_jsonl(args.data / "val.jsonl")
     random.Random(1).shuffle(val)  # fixed subset, independent of --seed
     val = val[: args.val_rows]
     rng = random.Random(args.seed)
+    if args.mix == "counterfactual":
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "issue-24-sidecar-comparison"))
+        from prepare_counterfactual import GROUP_OF_TYPE  # noqa: E402
+        from train_text_lora import as_item, swapped  # noqa: E402
+        train = [as_item(r) for r in train]
+        pools, groups = {}, {}
+        for it in train:
+            if it["type_agree"]:
+                pools.setdefault(it["answer_type"], []).append(it)
+                groups.setdefault(GROUP_OF_TYPE[it["answer_type"]], []).append(it)
+        far = {g: [d for g2, ds in groups.items() if g2 != g for d in ds] for g in groups}
+
+    def draw() -> list[dict]:
+        if args.mix == "plain":
+            return rng.sample(train, args.batch_size)
+        rows = []
+        while len(rows) < args.batch_size:
+            it = rng.choice(train)
+            sw = swapped(it, pools, far, rng)
+            if sw is None:
+                continue
+            rows.append(it)
+            rows += [version_row(r, kind) for kind, r in sw]
+        return rows
 
     params = [p_ for p_ in memory.parameters() if p_.requires_grad]
     n_params = {"trained": sum(p_.numel() for p_ in params),
@@ -169,6 +212,10 @@ def main() -> None:
         nonlocal best
         memory.eval()
         row = {"step": step, **validate(memory, val, args.val_batch, args.lambda_rec)}
+        if args.mix == "counterfactual":
+            for v in VERSIONS[1:]:
+                row[f"ce_qa_{v}"] = validate(memory, [version_row(r, v) for r in val], args.val_batch, 0.0)["ce_qa"]
+            row["select"] = round((row["ce_qa"] + row["ce_qa_same_type"] + row["ce_qa_nonsense"]) / 3, 4)
         memory.train()
         if step > 0 and (best is None or row[select_key] < best[0]):
             best = (row[select_key], step, memory.trainable_state())
@@ -179,7 +226,7 @@ def main() -> None:
     evaluate(0)
     started, running = time.time(), []
     for step in range(1, args.steps + 1):
-        rows = rng.sample(train, args.batch_size)
+        rows = draw()
         ce_qa, ce_rec = step_loss(memory, rows, args.lambda_rec, qa=args.lambda_qa > 0)
         loss = args.lambda_qa * ce_qa + args.lambda_rec * ce_rec
         opt.zero_grad(set_to_none=True)

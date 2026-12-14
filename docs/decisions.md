@@ -331,3 +331,113 @@ Issue: https://github.com/Necr0x0Der/memWMLM/issues/22 (first part of #18: recor
 - The null and shuffled record controls do not separate reading the content from pointing; the swapped-answer passage does.
 
 **Decision (forward, open):** the next step of #18 (storage test) is not taken. First, writer and reader have to be made to use the record's content; this needs a change of architecture or training protocol, to be discussed in #22 / #18. Single seed; Qwen3-1.7B only; no hyperparameter search.
+
+## 2026-12-04 — Issue #16, stage 0: the 1.7B vs 4B gap on LongMemEval oracle histories (branch `issue-16`)
+
+Issue: https://github.com/Necr0x0Der/memWMLM/issues/16 (design by besSveta; 2026-12-03 comment on scope). Experiment: `experiments/issue-16-sequential-memory/` (`README.md` pre-registered 2026-12-04 before any run, `RESULTS.md`). No training. Frozen Qwen3-1.7B and Qwen3-4B with the full oracle history in context, official LongMemEval prompt and rubric, all 500 questions; judge: Claude applying the official per-type rubric (no API judge available), with a 50-item human audit sample.
+
+- 4B − 1.7B = +17.6 [+13.2, +22.0] overall (54.0 vs 71.6); multi-session +27.1 [+18.8, +35.3], temporal-reasoning +27.1 [+17.3, +36.8], knowledge-update +11.5 [+1.3, +21.8], abstention +36.7. Single-session recall is 86–97% for both models. The pre-declared criterion (≥ +10 overall with CI > 0, and CI > 0 in ≥ 2 of the three memory categories) is met.
+- The gap is in combining facts across sessions, ordering/dating events and declining unanswerable questions, not in reading single facts. The 1.7B model's errors are mostly wrong values or order (128 of 230) and generic replies that ignore the history (43).
+- Context from #18 (2026-12-03): the per-token sidecar that #16 §3 would append is ruled out as a design starting point; the next stage uses one record per session.
+
+**Decision (forward):** the oracle setting has a target for a Direction A module. Stage 1 of #16 is reformulated: a trained per-session writer/reader (a few vectors per session, bytes per session reported against the text), trained on generated multi-session data with updates, and evaluated on all 500 LongMemEval oracle questions with the full-context, LoRA, last-session-only, null/shuffled and counterfactual-update controls. Its README amendment and success criteria are to be fixed before training.
+
+## 2026-12-04 — Issue #16, stage 1: per-session memory records fail their own validation; the generated data hurts in context (branch `issue-16`)
+
+Experiment: `experiments/issue-16-sequential-memory/` (`README.md` "Stage 1", pre-registered before training; `RESULTS.md` "stage 1"; diagnostic in `runs/issue-16/stage1-eval/diagnostic-sidecar.md`). Frozen Qwen3-1.7B; `SessionWriter` with 8 pooled cells of width 1,024 per session (32 KB in bf16, about 2.3× a median oracle session's text) plus an ordinal embedding; reader in the top 4 layers with LoRA r8; trained on 5,983 generated multi-session histories (Claude-authored content, exact labels); evaluated on all 500 LongMemEval oracle questions with the pre-registered controls; judge as in stage 0.
+
+- **All three pre-declared criteria are not met.** Sequential records 3.8 judged (4.8 automatic) vs null memory 8.0 (judged sample; 11.0 automatic) vs full-context 1.7B 54.0. sequential − null −6.2 [−9.2, −3.4]; sequential − shuffled 0.0; counterfactual follow rate 0 of 57; ρ = −0.19. One-shot, shuffled and last-session records produce the same answer as sequential records on 84–92% of questions. Per the pre-registration: the module does not read its own records; stop and report.
+- **Cause: memorisation, not a code bug.** On the generator's validation split (attribute values held out from training) accuracy was flat at 12.6–14.2% at every checkpoint while training loss fell to 0.45; teacher-forced validation loss 3.5 → 3.6 against 0.50 on training histories. Mask, LoRA scope, label alignment and the generation path were checked. The same data is learnable from context: the full-context LoRA control reaches 70.5% on that split.
+- **The LoRA control is a second negative:** with the full history in context it scores 28.6 on LongMemEval, −25.4 [−29.8, −21.0] against the untrained model, losing in every type. It learned the generated data's short-answer format and value prior ("10", "11", "12"; a refusal sentence) rather than reading. The generated data as authored transfers negatively to the benchmark.
+- **Protocol error (mine):** the pre-registered 2,048-token per-session cap was sized for the generated sessions (median 305 tokens) and truncated 859 of 948 oracle sessions (median 3,154 tokens). It does not change the verdict (the failure is on untruncated validation data) but any rerun must raise the cap or chunk sessions. One seed, one record size, one model.
+
+**Decision (forward):** no LongMemEval rerun of this module until two cheaper prerequisites hold, in this order: (1) a regenerated training set on which the full-context LoRA control does not lose against the untrained 1.7B on LongMemEval (wide value ranges, dates computed from session dates, longer sessions, free-form answers); (2) a record from which the reader copies held-out values on the synthetic validation split (the number to beat is the LoRA control's 70.5 on the same split; the current record gives 13). Candidates for (2) are a different source (not pooled last-layer states), more data, or a copy-friendly reader, each to be pre-registered. Stage 0's gap result stands; #16's claim (a module that narrows the 1.7B–4B gap) remains untested. Nothing committed yet.
+
+## 2026-12-07 — Issue #16, stage 2: the record writer is mean pooling; the custom split with model-format targets fixes the data path (branch `issue-16`)
+
+Experiment: `experiments/issue-16-sequential-memory/` (`README.md` "Stage 2", pre-registered 2026-12-07 before any run, with two dated amendments; `RESULTS.md` "stage 2"). The 500 oracle questions split 300/100/100 by grouped ids (`split_v1.json`); training on the train partition's own sessions and questions, checkpoints on validation, one pass on test; a session-reconstruction objective with a pre-declared gate before any answer training; frozen Qwen3-1.7B, same writer/reader as stage 1, session cap 6,144 tokens.
+
+- **Gate G failed for the record, and the cause is in the writer.** Reconstructing a validation session from its own record: user-turn token accuracy 64.5; from a zero record 58.7; from another session's record 64.5 (8 and 32 cells alike, flat over 10 epochs). `diagnose_records.py`: the written records are identical across sessions (pairwise cosine 0.9998; stage-1 sidecar 0.9985) because the writer's attention over the session's tokens is uniform (entropy 1.000 of uniform, untrained and trained): every cell is the mean of ~3,000 last-layer token states, which is the same vector for any session. `SessionWriter` has been mean pooling since stage 1; no record in stages 1–2 carried its session. Per the pre-registration: no step B, no memory conditions, no judging. The layer-20 secondary was skipped (deviation, recorded): a massive-activation token at position 0 would dominate the same mean.
+- **Data check D: the first LoRA control lost, the fix holds.** Trained on the gold strings (median 2 words, leading space), the control scored 37.0 on test, −20.0 [−30.0, −11.0] vs the untrained 57.0, never above the untrained model on validation at any checkpoint. With targets in the model's own answer format (the untrained 1.7B's judge-verified stage-0 answers for 160 train questions, the 4B's for 74, 66 dropped; `make_targets.py`), the control scores 61.0, +4.0 [−2.0, +10.0], no type losing. The stage-1 negative transfer was the answer rendering, not the benchmark data; validation and test were never touched by the targets.
+- Stage 0's gap result stands; #16's claim remains untested. Stage 1's "memorisation" is now explained: the reader had a constant record and learned answer priors.
+
+**Decision (forward):** no answer training and no LongMemEval memory conditions until a writer passes gate G (own record ≥ +10 user-turn accuracy over null on the validation sessions, another session's record ≤ 0.2 of that gain). The gate, the split, the model-format targets and the diagnostic are the fixed test bench. Which writer to try next is a design choice to be pre-registered: cells tied to positions or chunks of the session (no free queries over the whole session), or the delta-rule fast-weight state of issue #6 (writes every token, no pooling). Nothing committed yet.
+
+## 2026-12-08 — Issue #16, stage 2, step B: the cell memory answers nothing on LongMemEval (branch `issue-16`)
+
+Experiment: `experiments/issue-16-sequential-memory/` (`README.md` "Stage 2", amendment 2026-12-08 written before the run; `RESULTS.md` "stage 2, step B"). At the user's decision, step B (answer training with the history only in memory) and the test conditions were run on the step-A record although it had failed gate G, so that #16's question-answering experiment is measured directly. Initialised from `stage2-copy`; 234 train questions with model-format targets, answer loss plus the copy loss, 1,160 steps; frozen Qwen3-1.7B; judged on the 100 test questions with the stage-0 rules.
+
+- Sequential memory 7.0 judged, null 8.0, shuffled 11.0, one-shot and last-session 7.0; sequential − null −1.0 [−7.0, +5.0]; sequential − shuffled −4.0 [−8.0, −1.0]; counterfactual follow rate 0 of 11. All three pre-declared criteria not met. Against the LoRA control with the history in the prompt (61.0): −54.0 [−65.0, −43.0].
+- The prediction written before the run held: the records stayed identical across sessions after answer training (cosine 0.9995, attention entropy 0.9999 of uniform). Any non-zero record makes the model claim a history and guess values (27 of 100 answers state invented values; the zero record refuses 82 of 100), which is why the null record wins abstention.
+- The reconstruction gate and the end-to-end question answering give the same verdict for this writer.
+
+**Decision (forward):** unchanged from 2026-12-07. The `SessionWriter` record is closed as a candidate; the next writer is pre-registered and must pass gate G before answer training. Nothing committed yet.
+
+## 2026-12-09 — Issue #16, stage 2, step B long run: 100 epochs do not change the result (branch `issue-16`)
+
+Experiment: `experiments/issue-16-sequential-memory/` (`README.md` "Step B, long run", amendment written before the run; `RESULTS.md` "step B, long run"). The user's hypothesis was that 20 epochs of answer training was too short and that a longer run with a longer learning-rate decay might change the test result. Run: step B from the step-A checkpoint for 100 epochs (5,800 steps, lr floor 1%), with the mean train and validation answer loss and the record cosine logged every epoch (now the standing rule for every training run), checkpoints with optimizer state. Judged on the 100 test questions with the stage-0 rules.
+
+- Sequential memory 7.0 judged (20 epochs: 7.0), null 8.0, shuffled 7.0, one-shot 7.0, last-session 8.0; sequential − null −1.0 [−7.0, +5.0]; counterfactual follow rate 0 of 11; all three pre-declared criteria not met; LoRA control 61.0.
+- The training curve says why: the mean train loss falls monotonically from 1.14 to 0.75 and flattens by epoch 60 (control: 0.23), the validation loss rises from 6.3 to 7.5, the validation accuracy stays in 7–14 (best epoch 10), and the record cosine across sessions stays in 0.9986–0.9998 for all 100 epochs. The model fits the 234 training answers from the question text; the record never becomes session-dependent.
+- The prediction written before the run held in every part.
+
+**Decision (forward):** unchanged. The from-scratch 100-epoch run (pre-registered, launched 2026-12-09 01:03, same prediction) is the last check on this writer; the `SessionWriter` record stays closed as a candidate regardless of its outcome unless the record cosine falls below 0.99 and validation accuracy rises above the 9–14 band. Nothing committed yet.
+
+## 2026-12-09 — Issue #16, stage 3: showing the 1.7B where the evidence is gains +4, not significant (branch `issue-16`)
+
+Experiment: `experiments/issue-16-sequential-memory/` (`README.md` "Stage 3", pre-registered 2026-12-09 before any run, one amendment before the test run; `RESULTS.md` "stage 3, step 0"; `spotlight.py`). Context: the from-scratch step-B run was stopped at epoch 71 by the user (same pattern: train loss 0.715, validation accuracy ≤ 11, record cosine 0.9993; no evaluation); the memory line is paused. Stage 3 keeps the official prompt byte for byte and asks how much of the 1.7B-vs-4B gap is finding the evidence: an oracle additive bias on the attention logits from question/answer positions to the labelled evidence turns, frozen Qwen3-1.7B, no training.
+
+- Validation sweep (b ∈ {1, 2, 4, 8} × 5 layer bands, judged): best +5 over no spotlight (58 vs 53, b 2 in layers 7–13 and b 4 in layers 21–27); b 4 in all layers 46; b 8 breaks the model (7–52). The string metric ranked settings differently (its pick judged 51); selection switched to judged accuracy before the test run (amendment).
+- Test (b 2, layers 7–13): oracle 60, none 56, random 55, stage 0 57; oracle − none +4.0 [−2.0, +11.0], oracle − random +5.0 [−1.0, +11.0]. Pre-declared stop branch (CI includes 0). No type moves beyond noise; counting, date arithmetic and update errors recur under the oracle.
+
+**Decision (forward):** no trained pointer of this kind (it is bounded by the oracle's +4). The 1.7B's deficit on LongMemEval oracle histories is mainly in using the evidence, not locating it. A trainable reader over the lossless context (extra heads with evidence supervision, or LoRA trained with the spotlight) is not bounded by the oracle but must beat the LoRA-in-context control (61.0, +4.0 [−2.0, +10.0]); it needs its own pre-registration and the user's decision. Nothing committed yet.
+
+## 2026-12-09 — Issue #16, stage 4 step 0: Qwen's middle-layer states keep numbers and frequent words, rare words less (branch `issue-16`)
+
+Experiment: `experiments/issue-16-sequential-memory/` (`README.md` "Stage 4, step 0", pre-registered before the run; `RESULTS.md` "stage 4, step 0"; `probe_layers.py`). Question from the user: are the per-token hidden states a trainable reader would read a lossy encoding of the input? Linear probes from the state at a history position to the input token, layers 0/7/10/14/21, 100 validation histories, train on 80, score on 20.
+
+- Current token, held out: layer 0 88.2 (= OOV ceiling), layers 7/10/14/21 80.1/76.2/71.8/77.3; digit tokens 100/99.1/97.9/96.7/99.4; tokens seen 20+ times in training 97–99 at every middle layer (post-hoc split). The shortfall is in rare tokens; the pre-registered use rule (within 2 points of layer 0 on all tokens) is met by no middle layer. Previous token: 55 at layer 7 (floor 4).
+- Layer 7 is the best middle layer on every measure; layer 14 the worst; layer 21 recovers.
+
+**Decision (forward):** a reader over Qwen's own states should read at layer 7 (the band where the oracle spotlight also helped), with copying of rare names as a known risk; whether to build that reader is the user's decision and needs its own pre-registration with the LoRA-in-context control (61.0) as the bar. Nothing committed yet.
+
+## 2026-12-09 — Issue #16, stage 5: the cell memory with the history in context adds nothing session-specific (branch `issue-16`)
+
+Experiment: `experiments/issue-16-sequential-memory/` (`README.md` "Stage 5", pre-registered before any run, one amendment during the run; `RESULTS.md` "stage 5"; `train_stage2.py --mode qa-context`, `analyze_stage5.py`). The maintainer's proposal: keep the stage-2 cell memory that failed on its own (SessionWriter, 8 cells per session, readers in the last 4 layers, application LoRA; 46.5 M trainable parameters) and train it with the full history left in the prompt, to see whether the memory path helps retrieval from the history as is. Step-B recipe (init from the copy checkpoint, model-format targets plus copy loss, 20 epochs); judged on the 100 test questions with the stage-0 rules.
+
+- Own records 60, zero records 56, another history's records 59; LoRA control 61, untrained 57. Own − null +4.0 [−1.0, +10.0], own − shuffled +1.0 [0.0, +3.0], own − LoRA control −1.0 [−5.0, +3.0]. Own and shuffled give identical text on 71 questions and the same label on 99. The pre-declared "helps retrieval" criterion is not met; any gain is attributed to the extra parameters.
+- The record cosine across sessions stayed at 0.9995–0.9997 for all 20 epochs: with the answer already in the prompt, nothing pushes the writer to make session-specific records.
+- Run 1 ran out of GPU memory at epoch 14. It was resumed with the backward pass split (same gradient) and a fixed checkpoint bug (8 replayed steps after the tested step-300 checkpoint).
+
+**Decision (forward):** the maintainer's question is answered for this writer: with its records, the cell memory does not help retrieval from an in-context history, and the whole model is level with plain LoRA at 177× the parameters. A cell memory over context is worth re-testing only with a writer that passes gate G. The stalled stage-4 reader (layer-7 states) and that writer are the open options; the choice is the user's. Nothing committed yet.
+
+## 2026-12-10 — Issue #16, stage 6: from the same initialization, the memory adds nothing over LoRA, with or without the history (branch `issue-16`)
+
+Experiment: `experiments/issue-16-sequential-memory/` (`README.md` "Stage 6", pre-registered before any run; `RESULTS.md` "stage 6"; `analyze_stage6.py`). The user asked for four runs trained from scratch with the same seed, so that the memory and the LoRA can be separated:
+1. LoRA, history in the prompt;
+2. memory, history in the prompt, LoRA frozen at its zero-output init;
+3. memory + LoRA, history in the prompt;
+4. memory, no history, LoRA frozen.
+
+The copy objective and the copy-trained checkpoint were dropped. Every run used answer loss only, lr 1e-4 and 20 epochs, and was tested at its final checkpoint with no selection. Judged on the 100 test questions with the stage-0 rules.
+
+- Run 1: 61. Run 2: own 60, null 56, shuffled 60. Run 3: own 62, null 58, shuffled 62. Run 4: own 5, null 7, shuffled 4. Untrained 57.
+- **A** (memory carries the session) is not met in runs 2–4: own − shuffled is 0.0, 0.0 and +1.0. **B** (run 3 − run 1) is not met: +1.0 [−5, +7]. **C** (run 2 − untrained) is not met: +3.0 [−2, +8].
+- Record cosine across sessions was 0.992–0.999 in every epoch of every memory run. The writer collapses under the answer loss alone too, so the copy checkpoint was not the cause of the earlier failures.
+- The final-checkpoint LoRA scores the same as the stage-2 checkpoint selected by the string metric (61, difference 0.0 [−4, +4]).
+
+**Decision (forward):** the SessionWriter cell memory, however it is trained (copy objective, answer loss, history in or out of context), does not produce session-specific records. Further training-recipe variants of it are not worth running. A memory test needs a writer that is forced to differ across sessions, and that design choice is the user's. Nothing committed yet.
+
+## 2026-12-11 — Issue #16 wrap-up: what stages 0–6 established and what remains unproven (branch `issue-16`)
+
+Record: `experiments/issue-16-sequential-memory/` (`README.md` "Status and handoff", `RESULTS.md` overview and one section per stage; entries above dated 2026-12-04 … 2026-12-10). The issue comment summarising stages 0–6 is drafted for the maintainer to post. Nothing is committed; the branch is to be pushed and a PR opened on approval.
+
+**Established (later stages may rely on):**
+- The 1.7B → 4B gap on LongMemEval oracle histories with the full history in context: +17.6 [+13.2, +22.0] on 500 questions (54.0 vs 71.6; 57 vs 78 on the 100-question test partition), concentrated in multi-session, temporal-reasoning, knowledge-update and abstention; single-session recall is 86–97% for both models.
+- The test bench: `split_v1.json` (300/100/100, grouped ids, seed 20261207), model-format targets (`train_targets_v1.json`), the reconstruction gate G, null/shuffled record controls (shuffle unit: the whole history's records, donor matched on session count), judged accuracy with the stage-0 rules (never the string metric), paired bootstrap (10,000 resamples, seed 20261111). The data path is verified: the LoRA-in-context control trained on it scores 61.0 (+4.0 [−2.0, +10.0]).
+- `SessionWriter` (learned-query attention pooling over a whole session's last-layer states, 8 cells × 1,024) collapses to a session-independent record under the copy objective, under the answer objective with and without the history in the prompt, from the copy checkpoint and from scratch, over 20 and 100 epochs (cosine across sessions 0.992–0.9998; attention entropy 1.000 of uniform). Mechanism: uniform weights make each cell the mean of ~3,000 token states; the session-specific part is about 0.06% of the record.
+- With the history in the prompt, training any combination of memory and LoRA gives 60–62 against the untrained 57: not significant, and not session-dependent (own records = another history's records, 0.0 [0.0, 0.0] and 0.0 [−3.0, +3.0]). An oracle pointer to the evidence adds +4.0 [−2.0, +11.0]. The 1.7B's deficit is in using evidence it can see (counting, date arithmetic, updates, abstention).
+
+**Unproven / open:** any benefit of a learned memory on LongMemEval; whether a writer that differs across sessions by construction (delta-rule state from issue #6; chunk- or position-tied cells) passes gate G; whether readers below layer 24 (layer 7 per stage 4) change anything. One seed, one model size, 100 test questions (CIs about ±10 points); judge is Claude with the official rubrics, not GPT-4o, so absolute numbers are not comparable with the paper.
+
+**Decision (forward):** #16's claim is refuted for the `SessionWriter` memory and untested for any working memory. No further training-recipe variants of `SessionWriter`. The next step is a design decision by the maintainer: a writer that cannot pool to a mean, gate G before any answer training, training without the history in the prompt; each as a new pre-registration.

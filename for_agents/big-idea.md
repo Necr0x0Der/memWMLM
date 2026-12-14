@@ -103,6 +103,13 @@ Its memory was initially primitive: pooled embedding cells, writer/reader, reset
 - Selective training loss plateaued/noisy and did not fully converge.
 - WikiText is noisy: headers, `@-@`, truncation, regex splitting.
 
+### memWMLM, issue #16: LongMemEval (as of 2026-12-11)
+
+- Real multi-session dialogue histories (LongMemEval oracle, 500 questions; custom 300/100/100 split). Frozen Qwen3-1.7B with the full history in context 54.0, Qwen3-4B 71.6 (+17.6 [+13.2, +22.0]). The gap is in combining facts across sessions, dating and counting events, knowledge updates and abstention, not in single-fact recall.
+- The pooled per-session writer (8 cells × 1,024 per session, learned-query attention over the session's last-layer states) writes the same record for every session under every objective tried: reconstruction, answer loss with or without the history in context, 20–100 epochs, from a copy checkpoint and from scratch (cosine across sessions 0.992–0.9998). Its attention is uniform, so each cell is the mean of ~3,000 token states. With the history only in memory it answers 5–7%; with the history also in the prompt it is within noise of a 262 K-parameter LoRA (60–62 vs 61; untrained 57).
+- An oracle pointer to the evidence turns adds only +4 [−2, +11]: the small model's deficit is in using evidence it can see.
+- Lesson for the memory design: a writer must differ across sessions by construction (per-token writes, chunk- or position-tied cells) and pass a reconstruction gate before any answer training; the answer loss alone does not make a pooled writer selective. Details: issue #16, `experiments/issue-16-sequential-memory/`, `docs/decisions.md` (2026-12-04 … 2026-12-11).
+
 ## 5. Clarifications after experiments
 
 ### 5.1. Episodic memory ≠ semantic memory
@@ -160,5 +167,6 @@ The hypothesis "small LLM + rewritable memory ≈ large LLM" is **not proven yet
 - capacity 2048 vs 4096 is a real limit;
 - memory + competence can strongly improve base Qwen;
 - bAbI shows memory use, but in a task-specific regime.
+- on real multi-session dialogue (LongMemEval, issue #16) the pooled per-session writer carries nothing session-specific, and the small model's gap to 4B is in using evidence, not in accessing it.
 
 The next stage should test **retrieval, generalization, write-once, and update**, not only reproduction.

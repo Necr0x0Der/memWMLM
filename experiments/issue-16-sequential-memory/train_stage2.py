@@ -28,9 +28,9 @@ from pathlib import Path
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from stage1_common import (CONTEXT_TEMPLATE, MEMORY_TEMPLATE, ROOT, QwenChatPromptFormatter, answer_batch, build_model,
+from common import (CONTEXT_TEMPLATE, MEMORY_TEMPLATE, ROOT, QwenChatPromptFormatter, answer_batch, build_model,
                            render_history, repeat_rows, stack_memories, write_history)
-from stage2_common import (SPLIT, auto_correct, copy_loss, copy_target, last_hidden, load_partition, rel, session_source,
+from common import (SPLIT, auto_correct, copy_loss, copy_target, last_hidden, load_partition, rel, session_source,
                            unique_sessions)
 from session_memory import null_memory, write_session  # noqa: E402
 from run_generation import sha256  # noqa: E402
@@ -68,7 +68,7 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--max-steps", type=int, default=0, help="stop early (smoke tests)")
     p.add_argument("--val-limit", type=int, default=0, help="smoke tests: validation questions/sessions used")
     p.add_argument("--targets", type=Path, default=None,
-                   help="qa / lora-context: JSON from make_targets.py; answers in the model's own format, no leading "
+                   help="qa / lora-context: JSON from make_data.py targets; answers in the model's own format, no leading "
                         "space, train questions without a target are dropped (data check D fix). Default: gold strings.")
     p.add_argument("--lr-floor", type=float, default=0.05, help="linear decay stops at this fraction of --lr")
     p.add_argument("--resume", type=Path, default=None,

@@ -20,8 +20,8 @@ from pathlib import Path
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from stage1_common import CONTEXT_TEMPLATE, MEMORY_TEMPLATE, ROOT, QwenChatPromptFormatter, build_model, render_history, write_history
-from stage2_common import auto_correct, load_partition
+from common import CONTEXT_TEMPLATE, MEMORY_TEMPLATE, ROOT, QwenChatPromptFormatter, build_model, render_history, write_history
+from common import auto_correct, load_partition
 from session_memory import null_memory  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))

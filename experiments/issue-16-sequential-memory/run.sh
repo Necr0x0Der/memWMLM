@@ -33,13 +33,13 @@ stage1() {  # per-session records trained on generated dialogues, LongMemEval as
 }
 
 stage2() {  # custom split, copy gate G, model-format targets, LoRA control
-  $PY $P/make_split.py                                   # writes split_v1.json (committed)
+  $PY $P/make_data.py split                              # writes split_v1.json (committed)
   $PY $P/train_stage2.py --mode lora-context --out $R/stage2-lora-context-gold
   $PY $P/train_stage2.py --mode copy --out $R/stage2-copy
   $PY $P/train_stage2.py --mode copy --cells 32 --out $R/stage2-copy-32cells
   $PY $P/diagnose_records.py $R/stage2-copy
   $PY $P/diagnose_records.py $R/stage2-copy-32cells
-  $PY $P/make_targets.py                                 # writes train_targets_v1.json (committed); needs stage-0 judgments
+  $PY $P/make_data.py targets                            # writes train_targets_v1.json (committed); needs stage-0 judgments
   $PY $P/train_stage2.py --mode lora-context --targets $P/train_targets_v1.json --out $R/stage2-lora-context
   $PY $P/eval_stage2.py --checkpoint $R/stage2-lora-context
   # The gold-target control's outputs are stored as gen-lora-context-gold.jsonl; the original command for this
@@ -88,12 +88,12 @@ stage6() {  # four runs from one initialization, final checkpoints, no selection
 }
 
 analyze() {  # CPU only; reads the judged outputs, writes the tables quoted in RESULTS.md
-  $PY $P/analyze.py --prompt plain                       # -> runs/issue-16/analysis-plain.md
-  $PY $P/analyze_stage1.py                               # -> stage1-eval/analysis.md
-  $PY $P/analyze_stage2.py                               # -> stage2-eval/analysis.md
-  $PY $P/analyze_stage2.py --eval-dir $R/stage2-eval-100ep
-  $PY $P/analyze_stage5.py                               # -> stage5-eval/analysis.md
-  $PY $P/analyze_stage6.py                               # -> stage6-analysis.md
+  $PY $P/analyze.py stage0 --prompt plain                # -> runs/issue-16/analysis-plain.md
+  $PY $P/analyze.py stage1                               # -> stage1-eval/analysis.md
+  $PY $P/analyze.py stage2                               # -> stage2-eval/analysis.md
+  $PY $P/analyze.py stage2 --eval-dir $R/stage2-eval-100ep
+  $PY $P/analyze.py stage5                               # -> stage5-eval/analysis.md
+  $PY $P/analyze.py stage6                               # -> stage6-analysis.md
 }
 
 [ $# -gt 0 ] || { sed -n 2,3p "$0"; exit 1; }

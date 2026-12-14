@@ -27,7 +27,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(HERE))
 from memwmlm.models.qwen import QwenChatPromptFormatter  # noqa: E402
 from spotlight import MODEL, build  # noqa: E402
-from stage2_common import load_partition  # noqa: E402
+from common import load_partition  # noqa: E402
 from run_generation import RUNS  # noqa: E402
 
 LAYERS = [0, 7, 10, 14, 21]

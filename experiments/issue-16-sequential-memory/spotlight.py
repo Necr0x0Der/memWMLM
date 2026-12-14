@@ -33,7 +33,7 @@ sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(HERE))
 from memwmlm.models.qwen import QwenChatPromptFormatter  # noqa: E402
 from run_generation import RUNS, TEMPLATES, render_history  # noqa: E402
-from stage2_common import auto_correct, load_partition  # noqa: E402
+from common import auto_correct, load_partition  # noqa: E402
 
 MODEL = "Qwen/Qwen3-1.7B"
 MAX_NEW_TOKENS = 256

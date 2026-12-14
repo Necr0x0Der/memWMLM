@@ -24,7 +24,7 @@ from pathlib import Path
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from stage1_common import (CONTEXT_TEMPLATE, MEMORY_TEMPLATE, ROOT, QwenChatPromptFormatter, answer_batch, auto_correct,
+from common import (CONTEXT_TEMPLATE, MEMORY_TEMPLATE, ROOT, QwenChatPromptFormatter, answer_batch, auto_correct_stage1 as auto_correct,
                            build_model, group_histories, load_jsonl, render_history, repeat_rows, stack_memories,
                            write_history)
 from memwmlm.training.reset_pair import causal_answer_loss  # noqa: E402

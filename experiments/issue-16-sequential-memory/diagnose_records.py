@@ -24,8 +24,8 @@ import torch.nn.functional as F
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from stage1_common import ROOT, QwenChatPromptFormatter, build_model  # noqa: E402
-from stage2_common import load_partition, session_source, unique_sessions  # noqa: E402
+from common import ROOT, QwenChatPromptFormatter, build_model  # noqa: E402
+from common import load_partition, session_source, unique_sessions  # noqa: E402
 from train_stage2 import set_source_layer  # noqa: E402
 
 

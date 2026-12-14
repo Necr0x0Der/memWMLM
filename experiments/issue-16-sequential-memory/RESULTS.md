@@ -1,5 +1,12 @@
 # Issue #16: overview of stages 0–6 (written 2026-12-11; each stage's record follows below, unchanged)
 
+Scripts were merged into fewer files on 2026-12-14, after all runs, with no
+change in behaviour (README, "Files", has the mapping and the checks). The
+Reproduction blocks below use the new commands; the stage texts keep the
+script names they were written with. `run.sh` holds every command, and
+`records/runs.jsonl` the configs, logs, model answers and labels behind every
+number (`pack_records.py unpack`, then `run.sh analyze`).
+
 | stage | question | headline (judged with the stage-0 rules; 95% paired-bootstrap CI) | section |
 |---|---|---|---|
 | 0 | Is there a 1.7B → 4B gap with the full oracle history in context? | Yes: 54.0 vs 71.6 on all 500, +17.6 [+13.2, +22.0]; in multi-session, temporal, knowledge-update and abstention, not single-fact recall. | "stage 0" |
@@ -135,7 +142,7 @@ P=experiments/issue-16-sequential-memory
 .venv/bin/python $P/run_generation.py --model Qwen/Qwen3-1.7B --revision 70d244cc86ccca08cf5af4e1e306ecf908b1ad5e --prompt plain
 .venv/bin/python $P/run_generation.py --model Qwen/Qwen3-4B --revision 1cfa9a7208912126459214e8b04321603b3df60c --prompt plain
 # judge with judge.py batch / check (labels in runs/issue-16/judgments-*.jsonl)
-.venv/bin/python $P/analyze.py --prompt plain
+.venv/bin/python $P/analyze.py stage0 --prompt plain
 ```
 
 # Issue #16, stage 1: per-session memory records on LongMemEval
@@ -350,7 +357,7 @@ P=experiments/issue-16-sequential-memory
 .venv/bin/python $P/eval_stage1.py --checkpoint runs/issue-16/stage1-sidecar
 .venv/bin/python $P/eval_stage1.py --checkpoint runs/issue-16/stage1-lora-context
 # judge with judge.py batch / check (labels in runs/issue-16/stage1-eval/judgments-*.jsonl)
-.venv/bin/python $P/analyze_stage1.py
+.venv/bin/python $P/analyze.py stage1
 ```
 
 ---
@@ -533,15 +540,15 @@ fixed answer targets, the split, the gate and the diagnostic are reusable.
 
 ```bash
 P=experiments/issue-16-sequential-memory
-.venv/bin/python $P/make_split.py                      # split_v1.json (committed)
+.venv/bin/python $P/make_data.py split                  # split_v1.json (committed)
 .venv/bin/python $P/train_stage2.py --mode lora-context --out runs/issue-16/stage2-lora-context-gold
 .venv/bin/python $P/train_stage2.py --mode copy --out runs/issue-16/stage2-copy
 .venv/bin/python $P/train_stage2.py --mode copy --cells 32 --out runs/issue-16/stage2-copy-32cells
-.venv/bin/python $P/make_targets.py                    # train_targets_v1.json (committed)
+.venv/bin/python $P/make_data.py targets                # train_targets_v1.json (committed)
 .venv/bin/python $P/train_stage2.py --mode lora-context --targets $P/train_targets_v1.json --out runs/issue-16/stage2-lora-context
 .venv/bin/python $P/eval_stage2.py --checkpoint runs/issue-16/stage2-lora-context   # and the -gold run
 # judge with judge.py batch / check (labels in runs/issue-16/stage2-eval/judgments-*.jsonl)
-.venv/bin/python $P/analyze_stage2.py
+.venv/bin/python $P/analyze.py stage2
 .venv/bin/python $P/diagnose_records.py runs/issue-16/stage2-copy
 ```
 
@@ -669,7 +676,7 @@ P=experiments/issue-16-sequential-memory
 .venv/bin/python $P/train_stage2.py --mode qa --init runs/issue-16/stage2-copy --targets $P/train_targets_v1.json --out runs/issue-16/stage2-qa
 .venv/bin/python $P/eval_stage2.py --checkpoint runs/issue-16/stage2-qa
 # judge with judge.py batch / check (labels in runs/issue-16/stage2-eval/judgments-<condition>.jsonl)
-.venv/bin/python $P/analyze_stage2.py
+.venv/bin/python $P/analyze.py stage2
 .venv/bin/python $P/diagnose_records.py runs/issue-16/stage2-qa
 ```
 
@@ -825,7 +832,7 @@ P=experiments/issue-16-sequential-memory
 .venv/bin/python $P/train_stage2.py --mode qa --init runs/issue-16/stage2-copy --targets $P/train_targets_v1.json --out runs/issue-16/stage2-qa-100ep --epochs 100 --lr-floor 0.01
 .venv/bin/python $P/eval_stage2.py --checkpoint runs/issue-16/stage2-qa-100ep --out runs/issue-16/stage2-eval-100ep
 # judge with judge.py batch / check (labels in runs/issue-16/stage2-eval-100ep/judgments-<condition>.jsonl)
-.venv/bin/python $P/analyze_stage2.py --eval-dir runs/issue-16/stage2-eval-100ep
+.venv/bin/python $P/analyze.py stage2 --eval-dir runs/issue-16/stage2-eval-100ep
 .venv/bin/python $P/diagnose_records.py runs/issue-16/stage2-qa-100ep
 # continue training from the last checkpoint if ever needed:
 # .venv/bin/python $P/train_stage2.py --mode qa --resume runs/issue-16/stage2-qa-100ep/last ... --epochs 150
@@ -1134,7 +1141,7 @@ P=experiments/issue-16-sequential-memory
 .venv/bin/python $P/eval_stage2.py --checkpoint runs/issue-16/stage5-qa-context \
     --out runs/issue-16/stage5-eval                                                  # ~10 min
 # judge gen-{sequential,null,shuffled}.jsonl with the stage-0 rules -> judgments-*.jsonl
-.venv/bin/python $P/analyze_stage5.py
+.venv/bin/python $P/analyze.py stage5
 ```
 
 # Issue #16, stage 6: four runs from the same initialization (2026-12-10)
@@ -1300,5 +1307,5 @@ run stage6-mem-ctx      "--mode qa-context --freeze-lora"          "sequential n
 run stage6-mem-lora-ctx "--mode qa-context"                        "sequential null shuffled"  # 3.8 h
 run stage6-mem-noctx    "--mode qa --freeze-lora --filter-context" "sequential null shuffled"  # 1.6 h
 # judge the ten gen-*.jsonl files with the stage-0 rules -> judgments-*.jsonl
-.venv/bin/python experiments/issue-16-sequential-memory/analyze_stage6.py
+.venv/bin/python experiments/issue-16-sequential-memory/analyze.py stage6
 ```

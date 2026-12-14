@@ -24,7 +24,8 @@ memory. An oracle pointer to the evidence adds +4 [−2, +11] (stage 3): the
 - Branch `issue-16` on `037371c5` (main after PR #23). The runs were made
   with this folder's code uncommitted; it was committed unchanged on
   2026-12-14 together with the `docs/decisions.md` entries dated
-  2026-12-04 … 2026-12-11.
+  2026-12-04 … 2026-12-11, and the scripts were then merged into fewer files
+  with no change in behaviour (a second commit; "Files" has the mapping).
 - Checkpoints and outputs: `runs/issue-16/` (gitignored, on the laptop that
   ran them); each stage's Reproduction block in `RESULTS.md` names its
   directories. Every small record of those directories (configs, per-epoch
@@ -791,28 +792,33 @@ session.
   (Claude with the stage-0 rules, `judge.py`).
 - `pack_records.py pack|unpack` and `records/runs.jsonl` — the packed small
   records of every run (one JSON line per file, the issue-6 format).
-- `make_split.py` — freezes the stage-2 split (`split_v1.json`, question ids,
-  counts, source hash). `stage2_common.py` — partition loading, the copy
-  objective (chunked loss, user-turn weights) and gate metrics;
-  `train_stage2.py` — modes `lora-context` (control), `copy` (step A and the
+- `make_data.py split|targets` — freezes the stage-2 split (`split_v1.json`,
+  question ids, counts, source hash) and writes the model-format answer
+  targets for the train partition (`train_targets_v1.json`, data check D fix).
+- `common.py` — code shared by all scripts: prompt templates, history
+  rendering, memory writing, model building, partition loading, the copy
+  objective (chunked loss, user-turn weights), gate metrics and the two
+  automatic metrics (`auto_correct_stage1` for stage 1, `auto_correct` from
+  stage 2 on).
+- `train_stage2.py` — modes `lora-context` (control), `copy` (step A and the
   gate), `qa` (step B), `qa-context` (stages 5–6: memory with the history in
   the prompt); `--freeze-lora` (LoRA frozen at its zero-output init),
   `--filter-context` (the 8,192-token history filter in `qa` mode),
   `--aux-weight` (copy-loss weight; 0 in stage 6); since 2026-12-08 it logs
   the mean answer loss over all train questions and the record cosine across
   sessions at the end of every epoch (`--train-loss-every`, on by default;
-  standing rule for every training run in this repository);
+  standing rule for every training run in this repository).
   `eval_stage2.py` — the test conditions on the split (`--weights last.pt`
-  tests the final checkpoint instead of the selected one);
-  `analyze_stage2.py` — judged accuracies, CIs, gate and criteria (stage 2);
-  `analyze_stage5.py`, `analyze_stage6.py` — the same for stages 5 and 6
-  (criteria A/B/C, per-epoch curves; `runs/issue-16/stage6-analysis.md`);
-  `make_targets.py` → `train_targets_v1.json` — model-format answer targets
-  for the train partition (data check D fix); `diagnose_records.py` — are the
-  written records session-specific, and what does the writer's attention pool.
-- `dialogue_content.py` — authored material for the generator (domains, fact
-  schemas, phrasings, assistant replies); `gen_dialogues.py` — composes the
-  training and validation histories with labels (stage 1).
+  tests the final checkpoint instead of the selected one).
+  `diagnose_records.py` — are the written records session-specific, and what
+  does the writer's attention pool.
+- `analyze.py stage0|stage1|stage2|stage5|stage6` — every analysis table:
+  judged accuracies, paired bootstrap CIs, gates and the pre-declared
+  criteria of each stage, per-epoch curves (stage 6:
+  `runs/issue-16/stage6-analysis.md`).
+- `gen_dialogues.py` — the authored material for the stage-1 generator
+  (domains, fact schemas, phrasings, assistant replies) and the generator
+  that composes training and validation histories with labels.
 - `session_memory.py` — `SessionWriter` (R pooled cells per session with an
   ordinal embedding), memory assembly helpers (stage 1).
 - `train_stage1.py` — trains the sidecar (or the full-context LoRA control)
@@ -824,13 +830,31 @@ session.
 - `judge.py` — the official rubric per type (text copied from `evaluate_qa.py`);
   `batch` prints judging batches, `check` validates a judgment file against
   its generation file, `audit` prints the stratified human-audit sample.
-- `analyze.py` — stage-0 accuracies, paired bootstrap CIs, criterion check;
-  `analyze_stage1.py` — the same for the stage-1 conditions and criteria;
-  both write the tables used in `RESULTS.md`.
 - `spotlight.py` — stage 3: an oracle additive bias on the attention logits
   from question/answer positions to the labelled evidence turns, frozen
   model, no training. `probe_layers.py` — stage 4, step 0: linear probes from
   a history position's hidden state (layers 0/7/10/14/21) to the input token.
+
+**Scripts merged on 2026-12-14, after all runs** (the code as run is the
+first commit of this folder). No change in behaviour: each former script's
+code is unchanged inside one function or section of the new file, and only
+names that clashed were renamed. Checked on the committed records: every
+`analyze.py` subcommand writes byte-identical tables to its former script,
+`make_data.py` rewrites both data files byte for byte, `gen_dialogues.py`
+rewrites the 107 MB stage-1 dialogues byte for byte, and every name the
+training and evaluation scripts import has unchanged source. The stage
+texts above and in `RESULTS.md` keep the old names; the mapping is:
+
+| former file | now |
+|---|---|
+| `stage1_common.py`, `stage2_common.py` | `common.py` (stage-1 `auto_correct` / `REFUSAL_PATTERNS` renamed `auto_correct_stage1` / `REFUSAL_PATTERNS_STAGE1`) |
+| `analyze.py` (stage 0), `analyze_stage1.py`, `analyze_stage2.py`, `analyze_stage5.py`, `analyze_stage6.py` | `analyze.py stage0`, `stage1`, `stage2`, `stage5`, `stage6` |
+| `make_split.py`, `make_targets.py` | `make_data.py split`, `make_data.py targets` |
+| `dialogue_content.py`, `gen_dialogues.py` | `gen_dialogues.py` |
+| `runs/issue-16/run_stage5.sh`, `run_stage6.sh` and the commands in the docs | `run.sh` |
+
+The training and evaluation scripts changed only in their import lines and
+one help string.
 
 ## Reproduction
 

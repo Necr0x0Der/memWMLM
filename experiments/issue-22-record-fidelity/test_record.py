@@ -131,6 +131,25 @@ def test_gradients_reach_every_trainable_part(memory):
     assert all(p.grad is None and not p.requires_grad for p in memory.model.parameters() if id(p) not in adapters)
 
 
+@pytest.mark.parametrize("qa_weight,rec_weight", [(1.0, 0.7), (1.0, 0.0), (0.0, 1.0)])
+def test_micro_batches_match_full_batch_loss_and_gradients(memory, qa_weight, rec_weight):
+    from train import backward_batch, step_loss
+
+    # Unequal target lengths, opposite length order for QA and reconstruction, short final chunk.
+    rows = [{"question": "Where?", "passage": passage, "answer_surface": answer}
+            for passage, answer in [(PASSAGES[0], "the garden"), (PASSAGES[1], "Paris"),
+                                    ("Here.", "a place with a very long name")]]
+    qa, rec = step_loss(memory, rows, rec_weight, qa=qa_weight > 0)
+    (qa_weight * qa + rec_weight * rec).backward()
+    expected = {name: p.grad.clone() for name, p in memory.named_parameters() if p.requires_grad}
+    memory.zero_grad(set_to_none=True)
+    actual = backward_batch(memory, rows, qa_weight, rec_weight, micro_batch_size=2)
+    torch.testing.assert_close(actual, (qa.detach(), rec.detach()), atol=1e-5, rtol=1e-5)
+    for name, p in memory.named_parameters():
+        if p.requires_grad:
+            torch.testing.assert_close(p.grad, expected[name], atol=1e-5, rtol=1e-4)
+
+
 def test_checkpoint_roundtrip_excludes_qwen(memory, tokenizer):
     state = memory.trainable_state()
     assert not any(".base." in k for k in state)

@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Train the issue #22 record writer + reader projector on SQuAD only (never TriviaQA).
+"""Train the issue #22 record writer + reader projector on plain rows or the #24 counterfactual mix.
 
-Each step: ``--batch-size`` SQuAD rows; records of their passages (writer LoRA + m memory tokens); loss =
+Each step: ``--batch-size`` rows; records of their passages (writer LoRA + m memory tokens); loss =
 lambda_qa * CE_answer(question | own record) + lambda_rec * CE_reconstruct(passage | own record). Qwen3-1.7B stays
-frozen. Every ``--val-every`` steps: validation CE on a fixed SQuAD-dev subset with the own record, and (logged
+frozen. Every ``--val-every`` steps: validation CE on a fixed validation subset with the own record, and (logged
 only) with a shuffled record (another row's) and the null record (empty passage). Checkpoint = lowest validation
-CE_answer (CE_reconstruct when lambda_qa = 0).
+CE_answer (mean over versions for #24, CE_reconstruct when lambda_qa = 0).
 
 Two-stage control (amendment 2026-12-05): stage 1 ``--lambda-qa 0`` trains the writer (and projector) on
 reconstruction only; stage 2 ``--init STAGE1 --freeze-writer --lambda-rec 0`` freezes the writer (LoRA + memory
@@ -77,6 +77,35 @@ def step_loss(memory: RecordMemory, rows: list[dict], lambda_rec: float, record_
     return ce_qa, ce_rec
 
 
+def backward_batch(memory: RecordMemory, rows: list[dict], lambda_qa: float, lambda_rec: float,
+                   micro_batch_size: int) -> tuple[torch.Tensor, torch.Tensor]:
+    """Accumulate one logical batch. Caller clears gradients and clips/steps once per batch."""
+    if micro_batch_size >= len(rows):
+        qa, rec = step_loss(memory, rows, lambda_rec, qa=lambda_qa > 0)
+        (lambda_qa * qa + lambda_rec * rec).backward()
+        return qa.detach(), rec.detach()
+
+    chunks = [rows[i:i + micro_batch_size] for i in range(0, len(rows), micro_batch_size)]
+
+    def token_weights(field: str) -> list[float]:
+        # lm_loss averages over supervised tokens, including one <|im_end|> per target.
+        counts = [sum(len(memory.tokenizer(r[field], add_special_tokens=False)["input_ids"]) + 1
+                      for r in chunk) for chunk in chunks]
+        total = sum(counts)
+        return [n / total for n in counts]
+
+    qa_weights = token_weights("answer_surface") if lambda_qa > 0 else [0.] * len(chunks)
+    rec_weights = token_weights("passage") if lambda_rec > 0 else [0.] * len(chunks)
+    total_qa = torch.zeros((), device=memory.device)
+    total_rec = torch.zeros((), device=memory.device)
+    for chunk, w_qa, w_rec in zip(chunks, qa_weights, rec_weights, strict=True):
+        qa, rec = step_loss(memory, chunk, lambda_rec, qa=lambda_qa > 0)
+        (lambda_qa * w_qa * qa + lambda_rec * w_rec * rec).backward()
+        total_qa.add_(qa.detach(), alpha=w_qa)
+        total_rec.add_(rec.detach(), alpha=w_rec)
+    return total_qa, total_rec
+
+
 @torch.no_grad()
 def validate(memory: RecordMemory, val: list[dict], batch: int, lambda_rec: float) -> dict:
     sums = {"ce_qa": 0.0, "ce_rec": 0.0, "ce_qa_shuffled": 0.0, "ce_qa_null": 0.0}
@@ -113,6 +142,9 @@ def main() -> None:
     p.add_argument("--freeze-writer", action="store_true", help="train the projector only (needs --init)")
     p.add_argument("--steps", type=int, default=4000)
     p.add_argument("--batch-size", type=int, default=16)
+    p.add_argument("--micro-batch-size", type=int, default=None,
+                   help="maximum training rows per forward/backward pass (default: full batch); "
+                        "one optimizer step still uses --batch-size rows")
     p.add_argument("--lr", type=float, default=2e-4)
     p.add_argument("--warmup", type=int, default=100)
     p.add_argument("--clip", type=float, default=1.0)
@@ -125,6 +157,10 @@ def main() -> None:
     p.add_argument("--device", default="cuda")
     p.add_argument("--output", type=Path, required=True)
     args = p.parse_args()
+    if args.micro_batch_size is not None and args.micro_batch_size < 1:
+        p.error("--micro-batch-size must be positive")
+    if args.batch_size < 1 or (args.mix == "counterfactual" and args.batch_size % 4):
+        p.error("--batch-size must be positive and a multiple of 4 for the counterfactual mix")
     if args.freeze_writer and args.init is None:
         raise SystemExit("--freeze-writer needs --init (a trained writer)")
     if args.lambda_qa <= 0 and args.lambda_rec <= 0:
@@ -202,8 +238,9 @@ def main() -> None:
             "squad_manifest": json.loads((args.data / "manifest.json").read_text()) if (args.data / "manifest.json").exists() else None,
             "train_rows": len(train), "val_rows": len(val), "repository_commit": git("rev-parse", "HEAD"),
             "working_tree_dirty": bool(git("status", "--porcelain")), "torch": torch.__version__}
-    print(json.dumps({k: meta[k] for k in ("trainable_parameters", "record_bytes_bf16", "train_rows", "val_rows")}),
-          flush=True)
+    micro_batch_size = min(args.micro_batch_size or args.batch_size, args.batch_size)
+    print(json.dumps({**{k: meta[k] for k in ("trainable_parameters", "record_bytes_bf16", "train_rows", "val_rows")},
+                      "batch_size": args.batch_size, "micro_batch_size": micro_batch_size}), flush=True)
 
     args.output.parent.mkdir(parents=True, exist_ok=True)
     log, best = [], None
@@ -227,10 +264,8 @@ def main() -> None:
     started, running = time.time(), []
     for step in range(1, args.steps + 1):
         rows = draw()
-        ce_qa, ce_rec = step_loss(memory, rows, args.lambda_rec, qa=args.lambda_qa > 0)
-        loss = args.lambda_qa * ce_qa + args.lambda_rec * ce_rec
         opt.zero_grad(set_to_none=True)
-        loss.backward()
+        ce_qa, ce_rec = backward_batch(memory, rows, args.lambda_qa, args.lambda_rec, micro_batch_size)
         grad_norm = torch.nn.utils.clip_grad_norm_(params, args.clip)
         opt.step()
         sched.step()

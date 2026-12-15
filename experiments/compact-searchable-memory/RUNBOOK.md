@@ -72,10 +72,14 @@ PY
 OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 .venv/bin/python -m pytest experiments/issue-22-record-fidelity/test_record.py -q
 ```
 
-Требуемая VRAM и длительность на целевой машине пока не измерены. Пробный запуск
-ниже проверяет полный batch 16. Не уменьшать training batch молча: это изменит
-протокол; gradient accumulation в этом trainer не реализован. Batch разметки
-типов или оценки можно уменьшить при OOM, записав изменение.
+На одной RTX 3090 (24 GiB) обучение с batch 16 завершилось с CUDA OOM после
+шага 150 при вычислении reconstruction CE. Начальная validation с batch 32 прошла.
+Для повторного запуска используем `--batch-size 16 --micro-batch-size 4`.
+Trainer выбирает те же 16 строк, обрабатывает их по четыре и накапливает градиенты.
+Вклад каждой группы в QA и реконструкцию взвешивается отдельно по числу целевых
+токенов, включая конец ответа. Clipping, AdamW и scheduler выполняются один раз
+на 16 строк. Из-за округления в bf16 траектория обучения может отличаться.
+Без `--micro-batch-size` весь batch обрабатывается за один проход.
 
 ## 2. Подготовка данных
 
@@ -165,8 +169,10 @@ PY
 нужно снова задать при открытии нового shell; `PYTHONPATH` — из раздела 1.
 
 ```bash
-export OUT=runs/compact-searchable-memory/repro-24-seed0
+export OUT=runs/compact-searchable-memory/repro-24-seed0-mb4
 export DATA=runs/counterfactual/data
+export CUDA_VISIBLE_DEVICES=0
+set -o pipefail
 mkdir -p "$OUT"
 git rev-parse HEAD > "$OUT/commit.txt"
 git diff --binary > "$OUT/working-tree.patch"
@@ -177,13 +183,21 @@ cp experiments/compact-searchable-memory/RUNBOOK.md "$OUT/RUNBOOK.md"
 
 .venv/bin/python -u experiments/issue-22-record-fidelity/train.py \
   --data "$DATA" --mix counterfactual --memory-tokens 16 \
-  --steps 2 --batch-size 16 --val-rows 8 --val-batch 8 --val-every 1 \
+  --steps 2 --batch-size 16 --micro-batch-size 4 --val-rows 8 --val-batch 8 --val-every 1 \
   --seed 0 --output "$OUT/smoke/record.pt" 2>&1 | tee "$OUT/smoke.log"
 ```
 
 Проверить конечный `saved`, отсутствие NaN/OOM и наличие `smoke/record.pt`.
 Это проверка исполнения, не качества. Smoke checkpoint не используется для
 инициализации основного обучения. В оценочный набор на этом этапе не смотрим.
+
+Два шага не проверяют пиковое потребление памяти на длинных абзацах. При повторе
+после сбоя оставить старый каталог `repro-24-seed0` с журналом. Если данные уже
+готовы, достаточно повторить настройку shell и запустить разделы 3 и 4 с новым
+`OUT`. Проверить в начале лога `"batch_size": 16, "micro_batch_size": 4`.
+Проследить за прохождением шага 200 и первой validation на шаге 1000.
+Если снова не хватает памяти при обучении, попробовать `--micro-batch-size 2`
+в новом каталоге и зафиксировать этот выбор для обоих этапов.
 
 ## 4. Первый этап — 40 000 шагов с нуля
 
@@ -194,7 +208,7 @@ cp experiments/compact-searchable-memory/RUNBOOK.md "$OUT/RUNBOOK.md"
 .venv/bin/python -u experiments/issue-22-record-fidelity/train.py \
   --data "$DATA" --mix counterfactual --memory-tokens 16 \
   --lora-rank 16 --lora-alpha 32 --lambda-qa 1 --lambda-rec 1 \
-  --steps 40000 --batch-size 16 --lr 2e-4 --warmup 100 --clip 1 \
+  --steps 40000 --batch-size 16 --micro-batch-size 4 --lr 2e-4 --warmup 100 --clip 1 \
   --val-rows 512 --val-batch 32 --val-every 1000 --seed 0 \
   --output "$OUT/stage1/record.pt" 2>&1 | tee "$OUT/stage1.log"
 ```
@@ -215,7 +229,7 @@ optimizer/RNG нет. Прерывание процесса до конца те
   --data "$DATA" --mix counterfactual --memory-tokens 16 \
   --lora-rank 16 --lora-alpha 32 --lambda-qa 1 --lambda-rec 1 \
   --init "$OUT/stage1/record.pt" \
-  --steps 40000 --batch-size 16 --lr 1e-4 --warmup 1000 --clip 1 \
+  --steps 40000 --batch-size 16 --micro-batch-size 4 --lr 1e-4 --warmup 1000 --clip 1 \
   --val-rows 512 --val-batch 32 --val-every 1000 --seed 0 \
   --output "$OUT/stage2/record.pt" 2>&1 | tee "$OUT/stage2.log"
 ```
@@ -287,6 +301,6 @@ commit/diff и этот runbook. Если менялись файлы, не по
 обучение и GPU smoke здесь не запускались. Runbook не означает, что обученные
 веса уже получены.
 
-Проверки подготовки: 11 CPU-тестов `test_record.py` прошли; синтаксис восьми
-Bash-блоков и встроенных Python-фрагментов проверен. Это не заменяет GPU smoke
-на целевой машине и проверку подготовленных данных.
+CPU-тесты `test_record.py` проверяют в том числе совпадение потерь и градиентов
+с полным батчем при разных длинах ответов и абзацев. Пиковое потребление VRAM
+с микробатчами на целевой машине ещё предстоит измерить.

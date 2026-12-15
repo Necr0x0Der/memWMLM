@@ -17,13 +17,18 @@ number (`pack_records.py unpack`, then `run.sh analyze`).
 | 4 | Are Qwen's middle-layer states a readable copy of the input? | Layer 7: 80.1% of tokens and 99.1% of digits recoverable (layer 0: 88.2 / 100); rare tokens are lost. | "stage 4, step 0" |
 | 5 | The cell memory with the history also in the prompt (from the copy checkpoint) | own 60 / zero 56 / another session's 59; LoRA control 61; cosine 0.9995–0.9997. | "stage 5" |
 | 6 | Four runs from one initialization, answer loss only, final checkpoints | LoRA 61; memory 60/56/60; memory + LoRA 62/58/62; memory without the history 5/7/4; untrained 57. Criteria A, B, C all not met; cosine 0.992–0.999. | "stage 6" |
+| 7 (added 2026-12-14) | Do writers whose cells cannot collapse (one cell per turn; chunk-restricted cells) pass the reconstruction gate? | No: all three fail G exactly like the pooled writer, own +6.3/+5.9/+6.4 over null and another session's record the same. A probe finds each turn's content in its cell (top-1 25–29% of 2,041 turns, ~500× chance), so the reader ignores content the cells hold. Step B not run (stop rule). | "stage 7" |
+| 8 (added 2026-12-15) | Do readers early (layers 0–3, as #24's sidecar) or in the middle (12–15) read the turn cells the probe says hold content? | No: own +8.1 / +7.2 over null and another session's record the same (readers at 24–27: +6.4 / +6.4); own − shuffled ≤ +0.17 at any epoch. Stop rule: the frozen-Qwen cell memory on this bench ends here. | "stage 8" |
 
 One-line conclusion: the `SessionWriter` cell memory writes the same record for
 every session under every objective tried, so it carries nothing; with the
 history in the prompt, every trained variant is within noise of the LoRA
 control. The 1.7B–4B gap on these histories is real and lies in combining,
 dating and counting facts the model can already see. Caveats are in each stage
-section; decisions in `docs/decisions.md`.
+section; decisions in `docs/decisions.md`. Stages 7–8 (added 2026-12-14/15)
+close the memory line on this bench: cells that differ by construction and
+hold their turn's content are not read by cross-attention readers after layers
+0–3, 12–15 or 24–27 under the copy objective.
 
 # Issue #16, stage 0: the 1.7B vs 4B gap on LongMemEval oracle histories
 
@@ -1308,4 +1313,345 @@ run stage6-mem-lora-ctx "--mode qa-context"                        "sequential n
 run stage6-mem-noctx    "--mode qa --freeze-lora --filter-context" "sequential null shuffled"  # 1.6 h
 # judge the ten gen-*.jsonl files with the stage-0 rules -> judgments-*.jsonl
 .venv/bin/python experiments/issue-16-sequential-memory/analyze.py stage6
+```
+
+# Issue #16, stage 7: writers whose cells differ by construction
+
+Date: 2026-12-14. Protocol: `README.md` "Stage 7" (pre-registered the same
+day, before any run). Code: `session_memory.py` (`TurnWriter`, `ChunkWriter`,
+`turn_end_positions`), `train_stage2.py --writer {pool,chunk,turn}`; run with
+`run.sh 7`. Three copy runs, each the stage-2 step-A recipe (558 distinct train
+sessions, 10 epochs, lr 1e-4, 4-session accumulation, user-turn weight 4,
+seed 0, best checkpoint by own-record user-turn loss on the 178 distinct validation
+sessions; the README's 571 / 183 count sessions shared by two questions twice, the runs' `config.json` records 558 / 178). Gate G: own − null ≥ +10 points of user-turn token accuracy and
+shuffled − null ≤ 0.2 × (own − null). No test data was touched.
+
+| run | writer | source layer | cells per session | bytes per session (bf16) | trainable | GPU time |
+|---|---|---|---|---|---:|---|
+| `stage7-turn` | T, one cell per turn | last | number of turns (mean 11.5 on validation) | 4 KB per cell, about 48 KB for 12 turns | 42,370,052 | 1.6 h |
+| `stage7-chunk` | C, cell i attends only to chunk i of 8 | last | 8 | 32 KB | 46,507,012 | 1.7 h |
+| `stage7-turn-l7` | T, one cell per turn | 7 | as T | as T | 42,370,052 | 1.8 h |
+
+## Answer
+
+No. All three writers fail gate G in the same way as the pooled writer of
+stage 2. The record adds about 6 points of user-turn accuracy over no record,
+but another session's record adds exactly the same 6 points. Making the cells
+different by construction worked: the turn cells of one session are no longer
+copies of each other (cosine 0.46, against 0.99 for the pooled writer). But
+they are no more similar to each other than to the cells of other sessions
+(0.49), so what they hold is not this session's content in a form the reader
+uses. The stop rule applied: no answer training, no test evaluation, no
+judging.
+
+## Gate G (validation, 178 sessions, 58,425 user-turn tokens; best checkpoint)
+
+| run | best epoch | own | null | shuffled | own − null | shuffled − null | G | cell cosine within / across sessions |
+|---|---:|---:|---:|---:|---:|---:|---|---|
+| T, last layer | 9 of 10 | 64.93 | 58.60 | 64.92 | +6.33 | +6.32 | fail | 0.463 / 0.491 |
+| C | 10 of 10 | 64.57 | 58.66 | 64.58 | +5.91 | +5.92 | fail | 0.867 / 0.877 |
+| T, layer 7 | 9 of 10 | 64.75 | 58.36 | 64.72 | +6.39 | +6.36 | fail | 0.443 / 0.478 |
+| pooled, stage 2 (reference) | 10 of 10 | 64.55 | 58.65 | 64.49 | +5.90 | +5.84 | fail | about 0.9998 (record cosine) |
+
+User-turn loss tells the same story: own 1.327 and shuffled 1.330 against
+null 2.082 for T at the last layer; C 1.348 / 1.348 / 2.175; T at layer 7
+1.343 / 1.344 / 2.275. On the 40-session train probe the pattern is the same
+(T: own 65.0, null 57.2, shuffled 65.2), so this is not a failure to
+generalise: the writer does not carry the session on training sessions
+either.
+
+## Training (per epoch)
+
+Validation user-turn accuracy (own / null / shuffled) and cell cosine (within
+/ across sessions) at the end of each epoch:
+
+| epoch | T, last layer | cosine | C | cosine | T, layer 7 | cosine |
+|---:|---|---|---|---|---|---|
+| 1 | 63.92 / 58.33 / 63.92 | 0.68 / 0.70 | 63.81 / 58.10 / 63.84 | 0.998 / 0.996 | 63.89 / 57.89 / 63.86 | 0.94 / 0.94 |
+| 2 | 64.37 / 58.49 / 64.36 | 0.57 / 0.60 | 64.01 / 58.35 / 64.05 | 0.997 / 0.995 | 64.31 / 58.08 / 64.31 | 0.88 / 0.88 |
+| 3 | 64.63 / 58.61 / 64.57 | 0.56 / 0.58 | 64.18 / 58.57 / 64.19 | 0.996 / 0.994 | 64.34 / 58.20 / 64.35 | 0.78 / 0.79 |
+| 4 | 64.64 / 58.61 / 64.62 | 0.51 / 0.54 | 64.39 / 58.66 / 64.35 | 0.96 / 0.96 | 64.62 / 58.29 / 64.54 | 0.72 / 0.73 |
+| 5 | 64.87 / 58.54 / 64.81 | 0.53 / 0.55 | 64.49 / 58.69 / 64.53 | 0.92 / 0.93 | 64.62 / 58.39 / 64.61 | 0.61 / 0.63 |
+| 6 | 64.85 / 58.67 / 64.75 | 0.46 / 0.49 | 64.51 / 58.68 / 64.54 | 0.88 / 0.89 | 64.79 / 58.39 / 64.72 | 0.52 / 0.55 |
+| 7 | 64.87 / 58.63 / 64.87 | 0.48 / 0.50 | 64.53 / 58.71 / 64.56 | 0.87 / 0.88 | 64.81 / 58.34 / 64.74 | 0.48 / 0.52 |
+| 8 | 64.83 / 58.70 / 64.89 | 0.47 / 0.49 | 64.57 / 58.74 / 64.62 | 0.87 / 0.88 | 64.71 / 58.34 / 64.77 | 0.44 / 0.48 |
+| 9 | 64.93 / 58.60 / 64.92 | 0.46 / 0.49 | 64.55 / 58.70 / 64.59 | 0.87 / 0.88 | 64.75 / 58.36 / 64.72 | 0.44 / 0.48 |
+| 10 | 64.87 / 58.58 / 64.87 | 0.46 / 0.49 | 64.57 / 58.66 / 64.58 | 0.87 / 0.88 | 64.76 / 58.34 / 64.75 | 0.44 / 0.48 |
+
+Train loss (weighted copy loss), mean of the 13–14 logged steps per epoch
+(each step 4 sessions, so about 55 of 558 sessions per epoch), and the
+40-session train probe's own-record user-turn loss:
+
+| epoch | T, last layer | C | T, layer 7 |
+|---:|---|---|---|
+| 1 | 1.335 / 1.441 | 1.354 / 1.444 | 1.353 / 1.440 |
+| 2 | 1.184 / 1.389 | 1.191 / 1.409 | 1.188 / 1.399 |
+| 3 | 1.146 / 1.368 | 1.157 / 1.393 | 1.153 / 1.383 |
+| 4 | 1.133 / 1.357 | 1.148 / 1.382 | 1.146 / 1.371 |
+| 5 | 1.138 / 1.348 | 1.154 / 1.371 | 1.150 / 1.361 |
+| 6 | 1.096 / 1.340 | 1.111 / 1.366 | 1.109 / 1.352 |
+| 7 | 1.145 / 1.335 | 1.164 / 1.363 | 1.158 / 1.346 |
+| 8 | 1.130 / 1.331 | 1.149 / 1.360 | 1.144 / 1.345 |
+| 9 | 1.086 / 1.329 | 1.109 / 1.359 | 1.102 / 1.343 |
+| 10 | 1.141 / 1.328 | 1.163 / 1.359 | 1.156 / 1.342 |
+
+Every run flattens from epoch 6 on; own and shuffled never separate at any
+epoch (largest gap 0.1 point).
+
+## Diagnostic D: is the turn's content in the cells? (added after the gate, README "diagnostic D")
+
+The gate cannot tell whether the cells lack the turn's content or hold it
+while the reader ignores it. D measures it directly, with no training of
+Qwen or the writer. For every turn of the 558 train and 178 validation
+sessions (6,468 and 2,041 turns), four vectors: Qwen's state averaged over
+the turn (positive control), Qwen's state at the turn's last token (the
+writer's input), and the [key; value] cell of an untrained and of the trained
+turn writer. A ridge map from each vector to the turn's content (IDF-weighted
+mean input embedding of its tokens) is fitted on the train turns; each
+validation turn's prediction then has to pick its own turn out of all 2,041.
+
+| vector | top-1 (chance 0.05) | top-10 | median rank | top-1 within its session (chance 8.7) | top-1 user / assistant | nearest neighbour from same session (chance 0.53) | plain cosine within / across sessions |
+|---|---:|---:|---:|---:|---|---:|---|
+| **last layer (`stage7-turn`)** | | | | | | | |
+| turn mean | 94.0 | 99.8 | 1 | 95.3 | 93.7 / 94.3 | 56.2 | 0.874 / 0.787 |
+| turn end | 32.8 | 73.4 | 3 | 50.1 | 38.4 / 27.3 | 32.0 | 0.782 / 0.777 |
+| untrained cell | 25.6 | 65.4 | 5 | 46.1 | 31.0 / 20.3 | 27.5 | 0.793 / 0.787 |
+| trained cell | 24.7 | 64.0 | 5 | 46.6 | 30.8 / 18.7 | 12.8 | 0.425 / 0.460 |
+| **layer 7 (`stage7-turn-l7`)** | | | | | | | |
+| turn mean | 97.7 | 100.0 | 1 | 98.3 | 98.7 / 96.6 | 44.3 | 0.928 / 0.897 |
+| turn end | 41.0 | 70.8 | 3 | 66.2 | 60.5 / 21.5 | 14.3 | 0.825 / 0.819 |
+| untrained cell | 31.4 | 62.1 | 5 | 61.9 | 47.4 / 15.3 | 14.8 | 0.833 / 0.826 |
+| trained cell | 29.1 | 61.0 | 5 | 61.1 | 46.9 / 11.3 | 8.3 | 0.532 / 0.564 |
+
+All numbers in %, except ranks and cosines. Ridge λ was chosen on 20% of the
+train sessions from {1, …, 10⁴}; for most vectors the smallest value won, so
+a weaker penalty might score a little higher; the comparison between
+vectors does not depend on it.
+
+**Reading (rule fixed before the measurement): the content is in the cells,
+and the reader does not use it.**
+- A trained cell picks its own turn out of 2,041 in 25% (last layer) and 29%
+  (layer 7) of cases, about 500× chance, and finds the right turn within its
+  session about half the time. That is 75% and 71% of what Qwen's own
+  turn-end state gives, and about the same as the untrained writer: training
+  kept the content, it did not add or remove much.
+- The plain cosine hides this. Trained cells look as alike across sessions
+  as within one (0.43 against 0.46), because a large component is shared by
+  every cell. Once that is removed (centred), a cell's nearest neighbour comes
+  from its own session 12.8% of the time against 0.53% by chance.
+- One state per turn keeps only part of the turn: the turn mean retrieves
+  94–98%, the turn end 33–41%. At layer 7 the turn end keeps user turns
+  better (61%) than assistant turns (22%), which are about ten times longer.
+- So, in the gate runs, the reader got cells that held about a third of each
+  turn's content, and gained nothing from them compared with another
+  session's cells. The bottleneck is the reading side: readers after layers
+  24–27 plus a rank-8 LoRA, trained with the copy objective. #24's sidecar,
+  which did read content, injects after blocks 0–3.
+- Predictions: turn mean ≥ 30% held; turn end 2–20% wrong (33 and 41%);
+  trained cell within a factor of 2 of the turn end held; same-session
+  neighbour above chance held.
+- The first launch stopped at a session-count check (`571 / 183` expected,
+  `558 / 178` found) before measuring anything; the check was corrected and
+  the runs repeated unchanged. Log: `runs/issue-16/logs/stage7-diagnostic.log`.
+
+## Against the pre-registration
+
+- Gate G: **failed** by all three writers (own − null +5.9 to +6.4, needed
+  ≥ +10; shuffled − null equal to own − null, allowed ≤ 0.2 × it).
+- Predictions:
+  - T at the last layer passes G with own − null +10 to +25 and shuffled −
+    null ≤ +2: **wrong** (+6.3 and +6.3);
+  - C fails G: held;
+  - T at layer 7 level with or above T at the last layer: held (+6.4 against
+    +6.3; both fail).
+- Stop rule applied: no step B, no test evaluation, no judging.
+
+## Deviations
+
+- **No full-train-set mean loss per epoch.** The standing rule for training
+  runs (every run logs the mean loss over the whole training set each epoch)
+  was implemented in `train_stage2.py` for the answer modes only; the copy
+  mode logs the per-step batch loss (every 10th step) and a 40-session train
+  probe, as in stage 2. I did not notice this before launching. The tables
+  above use those two; only `best.pt` and `last.pt` were kept, so the
+  per-epoch full-set curve cannot be recomputed. The gate itself is measured
+  on all validation sessions and is not affected.
+- None otherwise. The runs used `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`
+  and the code at `4ccaf65` plus the uncommitted stage-7 changes.
+
+## What this supports
+
+- **The collapse was not the cause.** Removing the symmetry that made the
+  pooled cells identical (one cell per turn, or one cell per chunk) gives
+  cells that differ, and the reader still gains exactly as much from another
+  session's record as from its own. The ~6-point gain over no record is a
+  session-independent signal, the same in all four writers tried in stages 2
+  and 7.
+- **Not even at layer 7.** Stage 4 found the input tokens most readable from
+  layer 7; a frozen state per turn taken from there does no better.
+- **What the cells hold is not used as content.** Within-session cosine (0.44–0.46)
+  is no higher than across-session cosine (0.48–0.49). Diagnostic D (above,
+  added afterwards) separates the two explanations: the content is in the
+  cells (a linear probe recovers each turn's content from its cell at about
+  500× chance), so the reader (four readers after layers 24–27 plus a
+  rank-8 LoRA, as in stages 2–6) is what does not use it.
+- **For #16:** no writer tried on this bench (pooled, chunk, per turn, last
+  layer or layer 7) passes the reconstruction gate, so none can be expected
+  to carry a session into answer training. With the reader and training
+  signal of stages 2–7, the frozen 1.7B gives no evidence that a learned
+  record of its own states can carry a LongMemEval session.
+
+## Reproduction
+
+```bash
+experiments/issue-16-sequential-memory/run.sh 7    # ~5.1 h on an RTX 5090; stops after the gate if no writer passes
+for c in stage7-turn stage7-turn-l7; do            # diagnostic D, ~5 min each; writes record-diagnosis.json
+  .venv/bin/python experiments/issue-16-sequential-memory/diagnose_records.py runs/issue-16/$c
+done
+```
+
+# Issue #16, stage 8: readers early in the network
+
+Date: 2026-12-15 (runs 2026-12-14/15). Protocol: `README.md` "Stage 8"
+(pre-registered 2026-12-14, before any run). Code: `train_stage2.py
+--reader-layers`, `common.py build_model(reader_layers=...)` (readers and the
+application LoRA after the given 0-based layers, through
+`MemoryQwenConfig.injection_indices`); run with `run.sh 8`. Two copy runs of
+the stage-7 writer T from layer 7 (one 4 KB cell per turn), the stage-2 /
+stage-7 step-A recipe (558 distinct train sessions, 10 epochs, lr 1e-4,
+4-session accumulation, user-turn weight 4, seed 0, best checkpoint by
+own-record user-turn loss on the 178 distinct validation sessions), gate G as
+before (own − null ≥ +10 points of user-turn token accuracy and shuffled − null
+≤ 0.2 × (own − null)). New: after every epoch, without updates, the mean copy
+loss, user-turn loss and user-turn accuracy over all 558 train sessions with
+their own records, as the standing rule requires. No test data was touched;
+step B (`run.sh 8b`) was not run.
+
+| run | readers and LoRA after layers | trainable | GPU time (ten full-train passes included) |
+|---|---|---:|---|
+| `stage8-read0-3` | 0, 1, 2, 3 (as #24's sidecar) | 42,370,052 | 2.9 h |
+| `stage8-read12-15` | 12, 13, 14, 15 | 42,370,052 | 2.8 h |
+| `stage7-turn-l7` (reference) | 24, 25, 26, 27 | 42,370,052 | 1.8 h |
+
+## Answer
+
+No. Readers after layers 0–3 or 12–15 fail gate G exactly as the readers
+after 24–27 did: a session's own cells add 7–8 points of user-turn accuracy
+over no record, and another session's cells add the same 7–8 points. Moving
+the readers earlier raised the record-independent gain a little (+8.1 and
++7.2 against +6.4 at 24–27) and the session-specific gain not at all (own −
+shuffled ≤ +0.17 at any epoch of either run). The stop rule applies: the
+frozen-Qwen cell memory on this bench ends here, and the findings go to #31.
+
+## Gate G (validation, 178 sessions, 58,425 user-turn tokens; best checkpoint)
+
+| run | best epoch | own | null | shuffled | own − null | shuffled − null | own − shuffled | G | cell cosine within / across |
+|---|---:|---:|---:|---:|---:|---:|---:|---|---|
+| readers 0–3 | 9 of 10 | 66.38 | 58.33 | 66.25 | +8.05 | +7.92 | +0.13 | fail | 0.812 / 0.811 |
+| readers 12–15 | 8 of 10 | 66.62 | 59.44 | 66.51 | +7.18 | +7.07 | +0.11 | fail | 0.712 / 0.723 |
+| readers 24–27 (stage 7, reference) | 9 of 10 | 64.75 | 58.36 | 64.72 | +6.39 | +6.36 | +0.03 | fail | 0.443 / 0.478 |
+
+User-turn loss: own 1.270 / null 2.058 / shuffled 1.274 (readers 0–3) and
+1.243 / 2.042 / 1.247 (readers 12–15). The 40-session train probe shows the
+same (0–3: 65.9 / 56.9 / 65.9; 12–15: 66.8 / 58.0 / 66.8), so this is not a
+failure to generalise.
+
+## Training (per epoch)
+
+Validation user-turn accuracy (own / null / shuffled), cell cosine (within /
+across sessions), and the mean over all 558 train sessions with their own
+records of the copy loss, the user-turn loss and the user-turn accuracy, at
+the end of each epoch.
+
+Readers after layers 0–3:
+
+| epoch | validation own / null / shuffled | own − shuffled | cosine | train mean copy loss / user loss / user accuracy |
+|---:|---|---:|---|---|
+| 1 | 64.71 / 58.33 / 64.74 | −0.03 | 0.970 / 0.968 | 1.149 / 1.369 / 64.4 |
+| 2 | 65.38 / 58.45 / 65.34 | +0.04 | 0.958 / 0.957 | 1.128 / 1.333 / 65.1 |
+| 3 | 65.85 / 58.55 / 65.79 | +0.06 | 0.924 / 0.923 | 1.113 / 1.304 / 65.7 |
+| 4 | 65.96 / 58.41 / 65.99 | −0.03 | 0.870 / 0.870 | 1.107 / 1.292 / 65.9 |
+| 5 | 66.16 / 58.30 / 66.14 | +0.02 | 0.853 / 0.853 | 1.103 / 1.285 / 66.1 |
+| 6 | 66.16 / 58.34 / 66.10 | +0.06 | 0.839 / 0.839 | 1.100 / 1.280 / 66.1 |
+| 7 | 66.32 / 58.34 / 66.27 | +0.05 | 0.840 / 0.839 | 1.097 / 1.274 / 66.2 |
+| 8 | 66.33 / 58.37 / 66.28 | +0.05 | 0.816 / 0.815 | 1.096 / 1.273 / 66.3 |
+| 9 | 66.38 / 58.33 / 66.25 | +0.13 | 0.812 / 0.811 | 1.095 / 1.272 / 66.3 |
+| 10 | 66.32 / 58.36 / 66.29 | +0.03 | 0.812 / 0.811 | 1.095 / 1.271 / 66.3 |
+
+Readers after layers 12–15:
+
+| epoch | validation own / null / shuffled | own − shuffled | cosine | train mean copy loss / user loss / user accuracy |
+|---:|---|---:|---|---|
+| 1 | 65.29 / 58.69 / 65.29 | 0.00 | 0.946 / 0.944 | 1.124 / 1.325 / 65.2 |
+| 2 | 65.96 / 59.01 / 65.97 | −0.01 | 0.925 / 0.923 | 1.101 / 1.282 / 66.0 |
+| 3 | 66.22 / 59.26 / 66.23 | −0.01 | 0.899 / 0.899 | 1.086 / 1.259 / 66.5 |
+| 4 | 66.33 / 59.36 / 66.36 | −0.03 | 0.863 / 0.864 | 1.078 / 1.244 / 66.8 |
+| 5 | 66.55 / 59.44 / 66.43 | +0.12 | 0.830 / 0.833 | 1.072 / 1.232 / 67.1 |
+| 6 | 66.64 / 59.46 / 66.54 | +0.10 | 0.784 / 0.789 | 1.067 / 1.221 / 67.3 |
+| 7 | 66.61 / 59.42 / 66.55 | +0.06 | 0.728 / 0.736 | 1.063 / 1.213 / 67.4 |
+| 8 | 66.62 / 59.44 / 66.51 | +0.11 | 0.712 / 0.723 | 1.060 / 1.207 / 67.5 |
+| 9 | 66.65 / 59.44 / 66.48 | +0.17 | 0.692 / 0.703 | 1.059 / 1.204 / 67.6 |
+| 10 | 66.60 / 59.46 / 66.49 | +0.11 | 0.690 / 0.701 | 1.059 / 1.203 / 67.6 |
+
+The full-train mean copy loss falls monotonically and flattens from epoch 6,
+as the validation loss does (own 1.353 → 1.270 and 1.313 → 1.243); train and
+validation user-turn accuracy stay level (66–68), so 10 epochs neither
+underfit nor overfit this objective. The cells grow less alike as training
+goes on (cosine 0.97 → 0.81 and 0.95 → 0.69), with within-session cosine equal
+to across-session cosine at every epoch, and own and shuffled never separate
+by more than 0.17 point.
+
+## Against the pre-registration
+
+- Gate G: **failed** by both runs (own − null +8.1 and +7.2, needed ≥ +10;
+  shuffled − null equal to own − null, allowed ≤ 0.2 × it).
+- Predictions (low confidence):
+  - `stage8-read0-3` passes G with shuffled − null ≤ +2: **wrong** (+8.1 and
+    +7.9);
+  - `stage8-read12-15` between stage 7 and `stage8-read0-3` in own − null:
+    held (+7.2 between +6.4 and +8.1), trivially, since all three fail;
+  - own − shuffled > +0.1 point in both runs: held by a hair at the best
+    checkpoints (+0.13 and +0.11 against ≤ +0.1 in stage 7), which is 60–80
+    tokens of 58,425 and changes nothing.
+- Step B not run (no run passed G). Stop rule applied: the frozen-Qwen cell
+  memory on this bench ends with stage 8.
+
+## Deviations
+
+- None in protocol. Both runs logged the full-train mean loss after every
+  epoch, which fixes the stage-7 deviation. The runs took 2.9 and 2.8 h against
+  the estimated 2.4 h: the smoke test did not include the ten full-train
+  passes (about 4.5 min each).
+- Code at `4ccaf65` plus the uncommitted stage-7 and stage-8 changes
+  (`--reader-layers`, the full-train logging);
+  `PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True`.
+
+## What this supports
+
+- **Placement is not the lever.** With cells that hold the turn's content
+  (diagnostic D), readers after layers 0–3, 12–15 and 24–27 all gain the same
+  from a session's own cells as from another session's. Early placement, which
+  helped the pooled memory on bAbI in October (`docs/decisions.md`,
+  2026-10-15) and is where #24's sidecar reads, changes only the
+  record-independent part of the gain here (+6.4 → +8.1).
+- **What is left as the cause: the training signal or the reader form, not
+  the writer and not the placement.** The copy objective gives little pressure
+  to read: with no record at all the model predicts 58–59% of user-turn
+  tokens from the preceding turns, and each cell is one vector for a
+  261-token turn, from which a probe recovers the turn's bag of words at
+  25–31% top-1, far from the token sequence a copy target asks for. #24 found
+  that the training signal (swapped facts) decided whether a compact record
+  carried content. That test needs a different dataset and belongs to the #31
+  discussion, not to this bench.
+- **For #16:** four writers, three reader placements, the copy objective and
+  the answer objective (stages 2–8): no configuration of the frozen-Qwen cell
+  memory carries a LongMemEval session. #16's claim is refuted for this memory
+  family on this bench; the data path (split, targets, judge rules, controls)
+  stays reusable.
+
+## Reproduction
+
+```bash
+experiments/issue-16-sequential-memory/run.sh 8     # ~5.7 h on an RTX 5090; prints the gate line of each run
+experiments/issue-16-sequential-memory/run.sh 8b    # step B; exits at once when no run passed G (not run)
 ```

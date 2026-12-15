@@ -51,8 +51,12 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--lr", type=float, default=None, help="default: copy 1e-4, qa 5e-5, lora-context 1e-4")
     p.add_argument("--weight-decay", type=float, default=0.01)
     p.add_argument("--cells", type=int, default=8)
+    p.add_argument("--writer", choices=["pool", "chunk", "turn"], default="pool",
+                   help="pool: SessionWriter (stages 1-6); chunk / turn: stage 7 writers (README 'Stage 7')")
     p.add_argument("--memory-width", type=int, default=1024)
     p.add_argument("--injection-layers", type=int, default=4)
+    p.add_argument("--reader-layers", type=int, nargs="+", default=None,
+                   help="0-based layers for the readers and application LoRA (stage 8); default: the last --injection-layers")
     p.add_argument("--lora-rank", type=int, default=8)
     p.add_argument("--source-layer", type=int, default=-1, help="hidden_states index the writer pools (-1 = last layer)")
     p.add_argument("--max-session-tokens", type=int, default=6144)
@@ -62,8 +66,9 @@ def parse_args() -> argparse.Namespace:
     p.add_argument("--aux-weight", type=float, default=1.0, help="qa: weight of the copy loss term")
     p.add_argument("--eval-every", type=int, default=150, help="qa / lora-context: steps between validations")
     p.add_argument("--train-loss-every", type=int, default=1,
-                   help="qa / lora-context: every N epochs, log the mean answer loss over all train questions (and "
-                        "validation questions, gold-string targets) without updates; 0 disables")
+                   help="every N epochs, without updates: qa / lora-context log the mean answer loss over all train "
+                        "questions (and validation questions, gold-string targets); copy logs the mean copy loss and "
+                        "user-turn loss / accuracy over all train sessions with their own records; 0 disables")
     p.add_argument("--train-probe", type=int, default=40, help="copy: train sessions scored like validation")
     p.add_argument("--max-steps", type=int, default=0, help="stop early (smoke tests)")
     p.add_argument("--val-limit", type=int, default=0, help="smoke tests: validation questions/sessions used")
@@ -161,7 +166,11 @@ def record_similarity(model, tokenizer, formatter, sessions: list[dict], args) -
     keys = []
     for s in sessions:
         ids, mask = session_source(tokenizer, formatter, s, args.max_session_tokens)
-        keys.append(write_session(model, ids.to(model.device), mask.to(model.device), s["ordinal"]).keys[0].float().flatten())
+        rec = write_session(model, ids.to(model.device), mask.to(model.device), s["ordinal"])
+        if getattr(model.writer, "kind", "pool") == "turn":  # variable cell count: compare the mean key per session
+            keys.append(rec.keys[0][~rec.mask[0]].float().mean(dim=0))
+        else:
+            keys.append(rec.keys[0].float().flatten())
     k = torch.nn.functional.normalize(torch.stack(keys), dim=-1)
     c = k @ k.T
     model.train()
@@ -238,7 +247,42 @@ def evaluate_copy(model, tokenizer, formatter, sessions: list[dict], prepared: l
     out["gain_shuffled"] = round(shuf_gain, 4)
     out["gate"] = bool(own_gain >= 0.10 and shuf_gain <= 0.2 * own_gain)
     out["user_tokens"] = int(sums["own"][2].item())
+    out.update(cell_similarity(records, perm))
     return out
+
+
+def mean_copy_loss(model, sessions: list[dict], prepared: list[tuple]) -> dict:
+    """Copy mode, no updates: mean training loss (per session, as optimised) and user-turn loss / accuracy (per token)
+    over all given sessions, each with its own record."""
+    model.eval()
+    loss, user = 0.0, torch.zeros(3, dtype=torch.float64)
+    with torch.no_grad():
+        for s, (src_ids, src_mask, tgt_ids, labels, weights) in zip(sessions, prepared, strict=True):
+            rec = write_session(model, src_ids.to(model.device), src_mask.to(model.device), s["ordinal"])
+            d = copy_loss(model, last_hidden(model, tgt_ids, rec), labels, weights, grad=False)
+            n = d["user_tokens"].item()
+            loss += d["loss"].item()
+            user += torch.tensor([d["user_loss"].item() * n, d["user_accuracy"].item() * n, n], dtype=torch.float64)
+    model.train()
+    return {"train_mean_copy_loss": round(loss / len(sessions), 4), "train_mean_user_loss": round((user[0] / user[2]).item(), 4),
+            "train_mean_user_accuracy": round((user[1] / user[2]).item(), 4), "train_sessions_scored": len(sessions)}
+
+
+def cell_similarity(records: list, perm: list[int]) -> dict:
+    """Mean cosine between the cells (keys) of one record, and between cells of a record and of its shuffled partner."""
+    within, across, cells = [], [], []
+    for i, rec in enumerate(records):
+        k = torch.nn.functional.normalize(rec.keys[0][~rec.mask[0]].float(), dim=-1)
+        o = records[perm[i]]
+        ko = torch.nn.functional.normalize(o.keys[0][~o.mask[0]].float(), dim=-1)
+        n = k.shape[0]
+        cells.append(n)
+        if n > 1:
+            c = k @ k.T
+            within.append(c[~torch.eye(n, dtype=torch.bool, device=c.device)].mean().item())
+        across.append((k @ ko.T).mean().item())
+    return {"cell_cos_within": round(sum(within) / max(1, len(within)), 4),
+            "cell_cos_across": round(sum(across) / len(across), 4), "mean_cells": round(sum(cells) / len(cells), 2)}
 
 
 def main() -> None:
@@ -257,7 +301,8 @@ def main() -> None:
     qwen = AutoModelForCausalLM.from_pretrained(args.model, revision=args.revision, dtype=getattr(torch, args.dtype),
                                                 local_files_only=True).to("cuda")
     formatter = QwenChatPromptFormatter(tokenizer)
-    model = build_model(qwen, args.cells, args.memory_width, args.injection_layers, args.lora_rank)
+    model = build_model(qwen, args.cells, args.memory_width, args.injection_layers, args.lora_rank,
+                        writer=args.writer, tokenizer=tokenizer, reader_layers=args.reader_layers)
     set_source_layer(model, args.source_layer)
     if args.mode == "lora-context":
         for name, p in model.named_parameters():
@@ -273,6 +318,8 @@ def main() -> None:
         init_meta = json.loads((args.init / "config.json").read_text())
         for key in ("cells", "memory_width", "injection_layers", "lora_rank", "source_layer"):
             assert init_meta[key] == getattr(args, key), (key, init_meta[key], getattr(args, key))
+        assert init_meta.get("writer", "pool") == args.writer, ("writer", init_meta.get("writer", "pool"), args.writer)
+        assert init_meta.get("reader_layers") == args.reader_layers, ("reader_layers", init_meta.get("reader_layers"), args.reader_layers)
         model.load_trainable_state_dict(torch.load(args.init / "best.pt", map_location="cuda"))
     trainable = [p for p in model.parameters() if p.requires_grad]
     n_trainable = sum(p.numel() for p in trainable)
@@ -323,8 +370,10 @@ def main() -> None:
     meta = {
         "issue": 16, "stage": 2, "mode": args.mode, "model": args.model, "revision": args.revision, "dtype": args.dtype,
         "cells": args.cells, "memory_width": args.memory_width, "injection_layers": args.injection_layers,
-        "lora_rank": args.lora_rank, "source_layer": args.source_layer,
-        "bytes_per_session_bf16": args.cells * 2 * args.memory_width * 2,
+        "lora_rank": args.lora_rank, "source_layer": args.source_layer, "writer": args.writer,
+        "reader_layers": args.reader_layers, "reader_layer_indices": list(model.layer_indices),
+        "bytes_per_session_bf16": None if args.writer == "turn" else args.cells * 2 * args.memory_width * 2,
+        "bytes_per_cell_bf16": 2 * args.memory_width * 2,
         "epochs": args.epochs, "batch_histories": args.batch, "accumulate_sessions": args.accumulate, "lr": args.lr,
         "weight_decay": args.weight_decay, "user_weight": args.user_weight, "aux_weight": args.aux_weight,
         "max_session_tokens": args.max_session_tokens, "max_sessions": args.max_sessions,
@@ -407,6 +456,9 @@ def main() -> None:
             tr = evaluate_copy(model, tokenizer, formatter, [train_sessions[i] for i in probe], [train_prepared[i] for i in probe],
                                probe_perm, args)
             record({"step": step, "epoch": epoch, "val": val, "train_probe": tr})
+            if args.train_loss_every and (epoch + 1) % args.train_loss_every == 0:
+                record({"step": step, "epoch": epoch, **mean_copy_loss(model, train_sessions, train_prepared),
+                        "elapsed_s": round(time.perf_counter() - t0)})
             save("last")
             if best["score"] is None or val["own"]["user_loss"] < best["score"]:
                 best = {"score": val["own"]["user_loss"], "step": step, "epoch": epoch, "val": val, "train_probe": tr}

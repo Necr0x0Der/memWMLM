@@ -5,6 +5,20 @@ context: the 2026-12-03 comment on #16, the 2026-12-03 update on #18 (no per-tok
 
 ## Status and handoff (2026-12-11)
 
+*Update 2026-12-14:* stage 7 (below) tested writers whose cells differ by
+construction: one cell per turn (last layer and layer 7) and chunk-restricted
+cells. All three failed gate G the same way as the pooled writer: own record
++6 points over null, another session's record also +6. The "Unproven" item
+on such writers below is answered for these three; the rest of this section
+is as written on 2026-12-11.
+
+*Update 2026-12-15:* stage 8 (below) moved the readers and the LoRA to layers
+0–3 and 12–15 with the turn writer from layer 7, whose cells a probe found to
+hold their turn's content. Both runs failed G like the readers at 24–27 (own
++8.1 / +7.2 over null, another session's record the same). The pre-registered
+stop rule ends the frozen-Qwen cell memory on this bench; the findings go
+to #31.
+
 **Verdict so far.** The oracle setting has a clear target (stage 0: 4B − 1.7B
 = +17.6 [+13.2, +22.0] on all 500 questions; 78 vs 57 on the 100-question test
 partition), but the `SessionWriter` cell memory never carried its session. In
@@ -783,6 +797,212 @@ is not met: +3.0 [−2.0, +8.0]. The record cosine stayed between 0.992 and
 0.999 in all three memory runs. Every prediction held. Trained from scratch
 without the copy objective, the writer still makes the same record for every
 session.
+
+## Stage 7: writers whose cells differ by construction (pre-registered 2026-12-14, before any run)
+
+**Why.** In stages 1–6 the pooled `SessionWriter` wrote the same record for
+every session: its attention over a session is uniform, so each cell is the
+session mean, and the 8 cells receive identical gradients, so training never
+separates them. Stage 7 asks whether a record built from Qwen's own states can
+carry a session *at all* when the cells cannot collapse by construction. This
+is a diagnostic rung, not a proposed memory design: the turn writer below
+grows with the dialogue. It bounds what records made from these states can
+carry. If it fails, no smaller record made from the same states would pass;
+if it passes, compressing its cells into a fixed budget is the next stage. On
+this benchmark a memory can at best replace the context (the 1.7B scores
+54–57 with the full history in the prompt), so stage 7 tests memory against
+context, not memory against the 4B model.
+
+**Writers.** Reader, LoRA, copy objective, data and everything else as in
+stage 2, step A. Pooled path unchanged; the writer is selected with
+`train_stage2.py --writer {pool,turn,chunk}` and stored in `config.json`.
+- **T, turn cells.** One cell per turn of the session, user and assistant
+  alike, no role rule. Cell j = LayerNorm(W·LN(h_j) + e_turn(j) + e_session(k)),
+  then + MLP, then the key and value projections; h_j is Qwen's hidden state
+  at the last token of turn j, located from the character offsets of the
+  rendered `\n\n{role}:` markers (the turn before a marker ends at the
+  character before it; the last turn ends before `<|im_end|>`; in a session
+  cut at 6,144 tokens the last kept token ends the last kept turn). Cells per
+  session = number of turns (2–32 on the split, median 12 on test; padded
+  cells masked). 4,096 bytes per cell in bf16, so a median session is about
+  48 KB, 3.5× its text.
+- **C, chunk cells.** The stage-2 `SessionWriter`, 8 cells, except that cell
+  i attends only to the i-th of 8 contiguous, equal-length chunks of the
+  session's tokens. Fixed size, 32 KB per session. It cannot collapse by
+  symmetry, but each cell still pools about 400 tokens.
+- **Source layer.** The last layer, as in stages 1–6. One secondary run of T
+  from layer 7, where stage 4 found exact tokens most readable.
+
+**Step A, the gate.** Three copy runs, each exactly the stage-2 step A recipe
+(571 train sessions, 10 epochs, AdamW lr 1e-4, one session per step with 4-step
+accumulation, user-turn weight 4, bf16, seed 0, checkpoint = best own-record
+user-turn loss on validation): `stage7-turn` (T, last layer), `stage7-chunk`
+(C, last layer), `stage7-turn-l7` (T, layer 7). All three run regardless of
+each other's outcome. Gate G unchanged: on the 183 validation sessions,
+user-turn token accuracy own − null ≥ +10 points and shuffled − null ≤
+0.2 × (own − null). Reference, the pooled writer: own 64.6 / null 58.7 /
+shuffled 64.5 (failed). Added per-epoch diagnostics: mean cosine between the
+cells of one session and between cells of different sessions.
+
+*Predictions (stated before the runs).* T at the last layer passes G with own
+− null between +10 and +25 points and shuffled − null at most +2. C fails G
+(own − null below +10). T at layer 7 is level with or above T at the last
+layer.
+
+**Step B, only for a writer that passes G** (the one with the largest own −
+shuffled gain if several pass): answer training with the history only in
+memory, the stage-2 step B recipe (`--mode qa --init <gate run> --targets
+train_targets_v1.json`, 20 epochs, lr 5e-5, batch 4, copy loss kept at weight
+1, seed 0), tested at the **final** checkpoint (`--weights last.pt`, no
+selection) under own, null and shuffled records on the 100 test questions,
+judged with the stage-0 rules. Criterion A as in stage 6: own − null ≥ +5
+with CI > 0 and own − shuffled ≥ +5 with CI > 0. References: stage 2 step B
+7 / 8 / 11 and stage 6 run 4 5 / 7 / 4 (own / null / shuffled); untrained
+1.7B with the history in the prompt 57. *Prediction:* if G passes, own
+lands between 10 and 30, and shuffled is within 3 of null.
+
+**Stop rule.** If no writer passes G, no answer training and no judging
+follow; the finding is that neither one frozen state per turn nor
+chunk-restricted pooling carries a session's text to its own reader.
+
+**Outcome (2026-12-14; RESULTS.md "stage 7").** No writer passed G; the stop
+rule applied, so step B was not run and nothing was judged. Best checkpoints,
+user-turn token accuracy on validation, own / null / shuffled:
+- T, last layer: 64.9 / 58.6 / 64.9 (own − null +6.3, shuffled − null +6.3);
+- C: 64.6 / 58.7 / 64.6 (+5.9, +5.9);
+- T, layer 7: 64.8 / 58.4 / 64.7 (+6.4, +6.4);
+- pooled writer, stage 2, for reference: 64.6 / 58.7 / 64.5 (+5.9, +5.8).
+
+The turn cells no longer collapse: cosine between the cells of one session
+fell from 0.68 to 0.46 over training (C: 0.87). But cells of different
+sessions are just as similar (0.49; C 0.88), and another session's record
+gives the reader exactly what its own record gives. Predictions: T at the
+last layer passing G was wrong; C failing G held; T at layer 7 level with T at
+the last layer held (both fail by the same margin). Deviation: the copy mode
+of `train_stage2.py` logs the per-step batch loss and a 40-session train
+probe, not the mean loss over all 558 training sessions per epoch, which the
+standing rule for training runs asks for (RESULTS.md "stage 7", Deviations).
+
+### Stage 7, diagnostic D: is the turn's content in the cells? (added 2026-12-14, after the gate runs, before this measurement)
+
+Not part of the pre-registration above; asked by the user after the gate
+failed. The gate shows that the reader gets nothing session-specific from the
+turn cells. D separates two explanations: the content is **absent** from the
+cells, or it is **present and the reader does not use it**. No training of
+Qwen or the writer; only a ridge probe is fitted. For each of `stage7-turn`
+and `stage7-turn-l7` (`best.pt`), one frozen Qwen pass over the 558 train and
+178 validation sessions (distinct texts, the sets training used; the 571 /
+183 above count shared sessions twice), at the run's source layer. Per turn, four vectors:
+1. **turn mean** (positive control): Qwen's state averaged over the turn's
+   tokens;
+2. **turn end**: Qwen's state at the turn's last token, the writer's input;
+3. **untrained cell**: [key; value] of a randomly initialised turn writer
+   (`torch.manual_seed(0)`);
+4. **trained cell**: [key; value] of the trained writer, what the reader
+   attends to.
+
+Target per turn: the IDF-weighted mean of Qwen's input embeddings of the
+turn's content tokens (role marker excluded; IDF from the train turns). Two
+measures on the validation turns:
+- **Content retrieval.** A ridge map from vector to target is fitted on the
+  train turns (λ from {1, 10, 10², 10³, 10⁴}, chosen by top-1 on 20% of the
+  train sessions held out, then refitted on all train turns). For every
+  validation turn, its predicted target is compared by cosine with the true
+  targets of all validation turns. Reported: top-1 and top-10 accuracy, median
+  rank (chance top-1 = 1/N, N about 2,100), top-1 among the turns of the same
+  session only (chance = mean 1/turns), and top-1 by role.
+- **Same-session neighbour.** For every validation vector (centred on the
+  train mean), is its nearest other vector by cosine from the same session?
+  Chance = mean (turns − 1)/(N − 1). Also the plain cosine within / across
+  sessions, as logged in training.
+
+*Reading, fixed now.* Trained cells **carry the content** if their top-1
+retrieval is ≥ 10× chance and ≥ half that of the turn-end states; **do not
+carry it** if top-1 ≤ 3× chance; in between, partly. If the turn-end states
+themselves are ≤ 3× chance while the turn mean is far above, the content is
+not at the turn end, and the choice of state, not the writer or reader, is the
+bottleneck.
+
+*Predictions.* Turn mean: top-1 ≥ 30%. Turn end: top-1 between 2% and 20%.
+Trained cells: within a factor of 2 of the turn end (the writer is a
+near-invertible map of one state, so it keeps what the state has), so the
+reading would be "present, not used by the reader". Same-session neighbour
+well above chance for turn end and cells.
+
+Code: `diagnose_records.py <turn checkpoint>` (the turn-writer branch),
+writing `<checkpoint>/record-diagnosis.json`.
+
+**Outcome D (2026-12-14; RESULTS.md "stage 7", diagnostic D).** The content
+is in the cells. Top-1 retrieval of a turn's own content among 2,041
+validation turns (chance 0.05%), last layer / layer 7: turn mean 94.0 / 97.7,
+turn end 32.8 / 41.0, untrained cell 25.6 / 31.4, trained cell 24.7 / 29.1.
+Trained cells are about 500× chance and 75% / 71% of the turn end, so by the
+rule above they carry the content, and the reader does not use it.
+Predictions: turn mean ≥ 30% held; turn end 2–20% was wrong (higher);
+trained cells within a factor of 2 of the turn end held; same-session
+neighbour above chance held (trained cells 12.8% / 8.3% against 0.53%). The
+first run stopped at a session-count check before any measurement (558 / 178
+distinct sessions, not 571 / 183); rerun unchanged otherwise.
+
+## Stage 8: readers early in the network (pre-registered 2026-12-14, before any run)
+
+**Why.** Diagnostic D of stage 7 found that the turn cells hold each turn's
+content (a linear probe picks a turn's own content out of 2,041 from its cell
+in 25–29% of cases, about 500× chance), yet the gate runs gained nothing from
+a session's own cells over another session's. So the reading side fails. In
+stages 1–7 the readers (and the application LoRA) sat after Qwen's last four
+layers, 24–27: memory added there has one to four layers left to become the
+next token. The one memory in this project that read content, #24's sidecar,
+injects after blocks 0–3. Stage 8 moves the readers and changes nothing else.
+
+**Runs.** Writer T (one cell per turn) from layer 7, the stage-7 writer whose
+cells kept user turns best (diagnostic D: user-turn top-1 47% against 31% from
+the last layer). Readers and application LoRA (rank 8, q/o) after:
+- `stage8-read0-3`: layers 0, 1, 2, 3 (as #24);
+- `stage8-read12-15`: layers 12, 13, 14, 15 (to tell "early" from "not at the
+  end").
+
+Everything else is the stage-2 / stage-7 step-A recipe: 558 distinct train
+sessions, 10 epochs, AdamW lr 1e-4, 4-session accumulation, user-turn weight
+4, bf16, seed 0, checkpoint = best own-record user-turn loss on the 178
+validation sessions. Gate G unchanged (own − null ≥ +10 points of user-turn
+token accuracy and shuffled − null ≤ 0.2 × (own − null)). Reference, the
+same writer with readers at 24–27 (`stage7-turn-l7`): 64.8 / 58.4 / 64.7.
+New in the log, fixing the stage-7 deviation: after every epoch, without
+updates, the mean copy loss and user-turn loss / accuracy over all 558 train
+sessions with their own records. Smoke test (12 steps): peak 15.4 GB, 3 s
+per step as in stage 7; about 2.4 h per run.
+
+*Predictions (low confidence).* `stage8-read0-3` passes G: own − null
+≥ +10 with shuffled − null ≤ +2. `stage8-read12-15` lands between stage 7
+and `stage8-read0-3` in own − null. In both runs, own − shuffled is larger than
+in any stage-7 run (> +0.1 point).
+
+**Step B, only for a run that passes G** (the larger own − shuffled if both
+pass): the stage-7 step-B recipe (answer training with the history only in
+memory, `--init`, 20 epochs, lr 5e-5, batch 4, copy loss weight 1, seed 0;
+final checkpoint; own / null / shuffled on the 100 test questions, judged;
+criterion A: own − null ≥ +5 with CI > 0 and own − shuffled ≥ +5 with CI >
+0). Not started automatically: the gate results are reported to the user
+first (`run.sh 8b`).
+
+**Stop rule.** If neither run passes G, the frozen-Qwen cell memory on this
+bench ends with stage 8: cells that hold the content are not read by
+cross-attention readers early, in the middle or late, under the copy
+objective. The findings go to #31.
+
+**Outcome (2026-12-15; RESULTS.md "stage 8").** Neither run passed G.
+Readers after layers 0–3: own 66.4 / null 58.3 / shuffled 66.3 (own − null
++8.1, shuffled − null +7.9); after 12–15: 66.6 / 59.4 / 66.5 (+7.2 / +7.1);
+reference 24–27: 64.8 / 58.4 / 64.7 (+6.4 / +6.4). Own − shuffled ≤ +0.17 at
+every epoch of both runs. The full-train mean copy loss fell from 1.149 to
+1.095 (0–3) and from 1.124 to 1.059 (12–15), flat from epoch 6; cell cosine
+within ≈ across at every epoch (0.97 → 0.81 and 0.95 → 0.69). Predictions:
+`stage8-read0-3` passing G was wrong; `stage8-read12-15` between the two held,
+trivially; own − shuffled > +0.1 held by a hair (+0.13, +0.11; 60–80 tokens of
+58,425), within noise. Step B not run. **Stop rule applied:** the frozen-Qwen
+cell memory on this bench ends with stage 8; the findings go to #31. GPU: 2.9 h
+and 2.8 h (the ten full-train passes included; the 2.4 h estimate left them out).
 
 ## Files
 

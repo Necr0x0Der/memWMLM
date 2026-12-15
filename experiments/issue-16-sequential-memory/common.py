@@ -40,7 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from memwmlm.memory.embedding_memory import MemoryState  # noqa: E402
 from memwmlm.models.memory_qwen import FrozenQwenWithMemory, MemoryQwenConfig  # noqa: E402
 from memwmlm.models.qwen import QwenChatPromptFormatter  # noqa: E402
-from session_memory import SessionWriter, concat_memory, write_session  # noqa: E402
+from session_memory import ChunkWriter, SessionWriter, TurnWriter, concat_memory, write_session  # noqa: E402
 from run_generation import DATA, DATA_SHA256, ordered_sessions, sha256  # noqa: E402
 
 # Official LongMemEval answer template (plain), without the History Chats block, for memory conditions.
@@ -63,13 +63,27 @@ def render_history(dates: list[str], sessions: list[list[dict]]) -> str:
     return "".join("\n" + render_session(i, d, s) for i, (d, s) in enumerate(zip(dates, sessions, strict=True)))
 
 
-def build_model(qwen, cells: int, memory_width: int, injection_layers: int, lora_rank: int, heads: int = 8) -> FrozenQwenWithMemory:
+def build_model(qwen, cells: int, memory_width: int, injection_layers: int, lora_rank: int, heads: int = 8,
+                writer: str = "pool", tokenizer=None, reader_layers: list[int] | None = None) -> FrozenQwenWithMemory:
+    """``writer``: "pool" (stages 1-6, ``SessionWriter``), "chunk" or "turn" (stage 7; "turn" needs ``tokenizer``).
+    ``reader_layers``: 0-based Qwen layers after which the readers (and the application LoRA) sit (stage 8);
+    None = the last ``injection_layers`` layers (stages 1-7: 24-27)."""
     config = MemoryQwenConfig(memory_width=memory_width, writer_heads=heads, reader_heads=heads,
-                              injection_layers=injection_layers, lora_rank=lora_rank)
+                              injection_layers=injection_layers, lora_rank=lora_rank,
+                              injection_indices=tuple(reader_layers) if reader_layers else None)
     model = FrozenQwenWithMemory(qwen, config)
     hidden = int(qwen.config.hidden_size)
     param = next(qwen.parameters())
-    model.writer = SessionWriter(hidden, memory_width, cells, heads).to(device=param.device, dtype=param.dtype)
+    if writer == "pool":
+        model.writer = SessionWriter(hidden, memory_width, cells, heads).to(device=param.device, dtype=param.dtype)
+    elif writer == "chunk":
+        model.writer = ChunkWriter(hidden, memory_width, cells, heads).to(device=param.device, dtype=param.dtype)
+    elif writer == "turn":
+        assert tokenizer is not None, "the turn writer needs the tokenizer"
+        model.writer = TurnWriter(hidden, memory_width, heads).to(device=param.device, dtype=param.dtype)
+        model.writer.tokenizer = tokenizer
+    else:
+        raise ValueError(writer)
     return model
 
 

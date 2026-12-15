@@ -441,3 +441,33 @@ Record: `experiments/issue-16-sequential-memory/` (`README.md` "Status and hando
 **Unproven / open:** any benefit of a learned memory on LongMemEval; whether a writer that differs across sessions by construction (delta-rule state from issue #6; chunk- or position-tied cells) passes gate G; whether readers below layer 24 (layer 7 per stage 4) change anything. One seed, one model size, 100 test questions (CIs about ±10 points); judge is Claude with the official rubrics, not GPT-4o, so absolute numbers are not comparable with the paper.
 
 **Decision (forward):** #16's claim is refuted for the `SessionWriter` memory and untested for any working memory. No further training-recipe variants of `SessionWriter`. The next step is a design decision by the maintainer: a writer that cannot pool to a mean, gate G before any answer training, training without the history in the prompt; each as a new pre-registration.
+
+## 2026-12-14 — Issue #16, stage 7: writers whose cells cannot collapse still fail the reconstruction gate (branch `issue-16`)
+
+Experiment: `experiments/issue-16-sequential-memory/` (`README.md` "Stage 7", pre-registered before any run; `RESULTS.md` "stage 7"; `run.sh 7`). Three copy runs with the stage-2 step-A recipe, frozen Qwen3-1.7B, gate G on the 178 distinct validation sessions (own − null ≥ +10 points of user-turn token accuracy, shuffled − null ≤ 0.2 × that):
+
+- one cell per turn from the last layer (4 KB per cell, about 48 KB per 12-turn session): own 64.9 / null 58.6 / shuffled 64.9;
+- 8 cells, each restricted to one eighth of the session: 64.6 / 58.7 / 64.6;
+- one cell per turn from layer 7: 64.8 / 58.4 / 64.7;
+- the pooled `SessionWriter` of stage 2, for reference: 64.6 / 58.7 / 64.5.
+
+- **All three fail G exactly like the pooled writer:** the record adds about 6 points over no record, and another session's record adds the same 6 points. Own and shuffled never separate by more than 0.1 point at any epoch.
+- **The cells no longer collapse, but are not session-specific:** cosine between the turn cells of one session 0.44–0.46, between cells of different sessions 0.48–0.49 (pooled writer: 0.99+).
+- **The content is in the cells; the reader does not use it** (diagnostic D, added after the gate): a ridge probe picks each validation turn's own content out of 2,041 from its trained cell in 25% (last layer) / 29% (layer 7) of cases, about 500× chance and 70–75% of what Qwen's turn-end state gives; the turn-mean state gives 94–98%.
+- My prediction that the turn writer passes G was wrong. Step B (answer training) was not run, per the stop rule. The copy mode did not log the full-train-set mean loss per epoch (deviation, recorded in RESULTS).
+
+**Decision (forward):** the collapse of the pooled writer was not the reason the memory carried nothing: with cells that differ by construction, from the last layer or from layer 7, the reader on this bench (readers after layers 24–27 plus a rank-8 LoRA, copy objective) still gets only a session-independent signal. No further writer variants on this bench without a change of reader or training signal: the cells hold content the reader (after layers 24–27, copy objective) does not use. An untested candidate is reading early, as #24's sidecar does (blocks 0–3). Next step for #16: the maintainer's decision, in the light of #31.
+
+## 2026-12-15 — Issue #16, stage 8: readers early or in the middle do not read the turn cells either; the frozen-Qwen cell memory on this bench ends (branch `issue-16`)
+
+Experiment: `experiments/issue-16-sequential-memory/` (`README.md` "Stage 8", pre-registered 2026-12-14 before any run; `RESULTS.md` "stage 8"; `run.sh 8`). Two copy runs with the stage-7 turn writer from layer 7 (one 4 KB cell per turn) and the stage-2 step-A recipe, frozen Qwen3-1.7B, the readers and the rank-8 LoRA moved from layers 24–27 to 0–3 (as #24's sidecar) and to 12–15; gate G on the 178 distinct validation sessions (own − null ≥ +10 points of user-turn token accuracy, shuffled − null ≤ 0.2 × that). Both runs log the mean loss over all 558 train sessions after every epoch (the stage-7 deviation is fixed).
+
+- readers after layers 0–3: own 66.4 / null 58.3 / shuffled 66.3 (+8.1 / +7.9);
+- readers after layers 12–15: 66.6 / 59.4 / 66.5 (+7.2 / +7.1);
+- readers after layers 24–27 (stage 7, reference): 64.8 / 58.4 / 64.7 (+6.4 / +6.4).
+
+- **Both fail G the same way:** another session's cells give the same gain as the session's own; own − shuffled ≤ +0.17 points at every epoch of either run. Earlier readers raise the record-independent gain a little, the session-specific gain not at all.
+- Training is sound: the full-train mean copy loss falls monotonically and flattens from epoch 6 (1.149 → 1.095 and 1.124 → 1.059), train and validation user-turn accuracy stay level (66–68), the cells grow less alike with training (cosine 0.97 → 0.81 and 0.95 → 0.69), and within-session cosine equals across-session cosine throughout.
+- My prediction that readers at 0–3 pass G was wrong. Step B not run (stop rule). Deviations: none; the runs took 2.9 / 2.8 h against the estimated 2.4 h because the estimate left out the ten full-train passes.
+
+**Decision (forward):** the pre-registered stop rule applies: the frozen-Qwen cell memory on this bench ends with stage 8. Across stages 2–8, four writers (pooled, chunk-tied, one cell per turn from the last layer and from layer 7), three reader placements (0–3, 12–15, 24–27), the copy objective and the answer objective never gave the reader anything session-specific, while a linear probe finds the turn's content in the cells (stage 7, diagnostic D). Placement, which helped the pooled memory on bAbI (2026-10-15 entry), is not the lever here; what remains untested on this bench is the training signal (#24: swapped facts decided whether a record carried content), and that belongs to the #31 discussion. No further runs on #16 without a decision there. #16's claim (a memory module that narrows the 1.7B–4B gap and beats LoRA) is refuted for this memory family; the data path (split, model-format targets, judge rules, own / null / shuffled controls, `run.sh`, `records/runs.jsonl`) stays reusable.

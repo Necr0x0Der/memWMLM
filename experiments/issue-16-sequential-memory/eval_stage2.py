@@ -64,7 +64,8 @@ def main() -> None:
     qwen = AutoModelForCausalLM.from_pretrained(config["model"], revision=config["revision"],
                                                 dtype=getattr(torch, config["dtype"]), local_files_only=True).to("cuda")
     formatter = QwenChatPromptFormatter(tokenizer)
-    model = build_model(qwen, config["cells"], config["memory_width"], config["injection_layers"], config["lora_rank"])
+    model = build_model(qwen, config["cells"], config["memory_width"], config["injection_layers"], config["lora_rank"],
+                        writer=config.get("writer", "pool"), tokenizer=tokenizer, reader_layers=config.get("reader_layers"))
     set_source_layer(model, config.get("source_layer", -1))
     if mode == "lora-context":
         for name, p in model.named_parameters():
@@ -77,7 +78,8 @@ def main() -> None:
     model.load_trainable_state_dict(torch.load(args.checkpoint / args.weights, map_location="cuda"))
     model.eval()
     cap, max_sessions = config["max_session_tokens"], config["max_sessions"]
-    bytes_per_session = config["cells"] * 2 * config["memory_width"] * 2
+    # turn writer (stage 7): cells vary per session, so the per-question "memory_bytes" field is the size measure
+    bytes_per_session = None if config.get("writer") == "turn" else config["cells"] * 2 * config["memory_width"] * 2
 
     def generate(prompt: str, memory=None) -> tuple[str, int, int, bool]:
         enc = tokenizer(prompt, return_tensors="pt", add_special_tokens=False).to(model.device)

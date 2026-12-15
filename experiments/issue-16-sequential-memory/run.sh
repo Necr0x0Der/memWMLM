@@ -1,6 +1,6 @@
 #!/bin/bash
-# Issue #16: every run of stages 0-6, in the order they were made.  Usage: run.sh <stage> [...]
-#   stages: 0 1 2 2b 3 4 5 6 analyze   (run.sh 6  reruns stage 6; run.sh analyze  rewrites every analysis table)
+# Issue #16: every run of stages 0-8, in the order they were made.  Usage: run.sh <stage> [...]
+#   stages: 0 1 2 2b 3 4 5 6 7 8 8b analyze   (run.sh 6  reruns stage 6; run.sh analyze  rewrites every analysis table)
 # Arguments are the ones recorded in each run's config.json and in runs/issue-16/logs/*.log (packed in
 # records/runs.jsonl; `pack_records.py unpack` restores them). One RTX 5090 (24 GB); GPU time where recorded.
 # Judging is not scripted: Claude labels every gen-*.jsonl with the stage-0 rules (README, "Stage 0") using
@@ -87,6 +87,65 @@ stage6() {  # four runs from one initialization, final checkpoints, no selection
   run stage6-mem-noctx    "--mode qa --freeze-lora --filter-context" "sequential null shuffled"
 }
 
+stage7() {  # writers whose cells differ by construction (README "Stage 7"): gate G for three writers, then step B
+  $PY $P/train_stage2.py --mode copy --writer turn --out $R/stage7-turn || echo "stage7-turn FAILED"
+  $PY $P/train_stage2.py --mode copy --writer chunk --out $R/stage7-chunk || echo "stage7-chunk FAILED"
+  $PY $P/train_stage2.py --mode copy --writer turn --source-layer 7 --out $R/stage7-turn-l7 || echo "stage7-turn-l7 FAILED"
+  # pre-registered: step B only for a writer that passed G; if several, the largest own - shuffled gain
+  best=$($PY - "$R" <<'PYEOF'
+import json, sys
+from pathlib import Path
+R = Path(sys.argv[1])
+passed = []
+for name in ("stage7-turn", "stage7-chunk", "stage7-turn-l7"):
+    f = R / name / "best.json"
+    if f.exists():
+        v = json.loads(f.read_text())["val"]
+        if v["gate"]:
+            passed.append((v["gain_own"] - v["gain_shuffled"], name))
+print(max(passed)[1] if passed else "")
+PYEOF
+)
+  if [ -z "$best" ]; then echo "stage 7: no writer passed gate G; stop (pre-registered)"; return 0; fi
+  W=$($PY -c "import json; c = json.load(open('$R/$best/config.json')); print(c['writer'], c['source_layer'])")
+  echo "stage 7: step B from $best (writer, source layer: $W)"
+  $PY $P/train_stage2.py --mode qa --writer ${W% *} --source-layer ${W#* } --init $R/$best \
+      --targets $P/train_targets_v1.json --out $R/stage7-qa
+  $PY $P/eval_stage2.py --checkpoint $R/stage7-qa --weights last.pt --conditions sequential null shuffled --out $R/stage7-eval
+}
+
+stage8() {  # readers early / in the middle (README "Stage 8"): gate G for two placements (2.9 + 2.8 h); step B is run.sh 8b
+  T="--mode copy --writer turn --source-layer 7"
+  $PY $P/train_stage2.py $T --reader-layers 0 1 2 3 --out $R/stage8-read0-3 || echo "stage8-read0-3 FAILED"
+  $PY $P/train_stage2.py $T --reader-layers 12 13 14 15 --out $R/stage8-read12-15 || echo "stage8-read12-15 FAILED"
+  for c in stage8-read0-3 stage8-read12-15; do
+    $PY -c "import json; v = json.load(open('$R/$c/best.json'))['val']; print('$c', 'gate', v['gate'], 'own', v['own']['user_accuracy'], 'null', v['null']['user_accuracy'], 'shuffled', v['shuffled']['user_accuracy'])" || true
+  done
+}
+
+stage8b() {  # step B for the stage-8 run that passed G (larger own - shuffled); started by hand after the gate report
+  best=$($PY - "$R" <<'PYEOF'
+import json, sys
+from pathlib import Path
+R = Path(sys.argv[1])
+passed = []
+for name in ("stage8-read0-3", "stage8-read12-15"):
+    f = R / name / "best.json"
+    if f.exists():
+        v = json.loads(f.read_text())["val"]
+        if v["gate"]:
+            passed.append((v["gain_own"] - v["gain_shuffled"], name))
+print(max(passed)[1] if passed else "")
+PYEOF
+)
+  if [ -z "$best" ]; then echo "stage 8: no run passed gate G; stop (pre-registered)"; return 0; fi
+  L=$($PY -c "import json; print(*json.load(open('$R/$best/config.json'))['reader_layers'])")
+  echo "stage 8: step B from $best (readers after layers $L)"
+  $PY $P/train_stage2.py --mode qa --writer turn --source-layer 7 --reader-layers $L --init $R/$best \
+      --targets $P/train_targets_v1.json --out $R/stage8-qa
+  $PY $P/eval_stage2.py --checkpoint $R/stage8-qa --weights last.pt --conditions sequential null shuffled --out $R/stage8-eval
+}
+
 analyze() {  # CPU only; reads the judged outputs, writes the tables quoted in RESULTS.md
   $PY $P/analyze.py stage0 --prompt plain                # -> runs/issue-16/analysis-plain.md
   $PY $P/analyze.py stage1                               # -> stage1-eval/analysis.md
@@ -99,7 +158,7 @@ analyze() {  # CPU only; reads the judged outputs, writes the tables quoted in R
 [ $# -gt 0 ] || { sed -n 2,3p "$0"; exit 1; }
 for s in "$@"; do
   case $s in
-    0|1|2|2b|3|4|5|6) "stage$s" ;;
+    0|1|2|2b|3|4|5|6|7|8|8b) "stage$s" ;;
     analyze) analyze ;;
     *) echo "unknown stage: $s"; exit 1 ;;
   esac

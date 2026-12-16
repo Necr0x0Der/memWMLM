@@ -19,6 +19,12 @@ hold their turn's content. Both runs failed G like the readers at 24–27 (own
 stop rule ends the frozen-Qwen cell memory on this bench; the findings go
 to #31.
 
+*Update 2026-12-16:* two measurements requested by the author of #16 on
+2026-12-15, answered from the existing checkpoints without training
+("Post-stop diagnostics E and F" below): whether a turn cell keeps the exact
+value of a number, and the gate with the readers switched off. The stop rule
+stands.
+
 **Verdict so far.** The oracle setting has a clear target (stage 0: 4B − 1.7B
 = +17.6 [+13.2, +22.0] on all 500 questions; 78 vs 57 on the 100-question test
 partition), but the `SessionWriter` cell memory never carried its session. In
@@ -1004,6 +1010,139 @@ trivially; own − shuffled > +0.1 held by a hair (+0.13, +0.11; 60–80 tokens 
 cell memory on this bench ends with stage 8; the findings go to #31. GPU: 2.9 h
 and 2.8 h (the ten full-train passes included; the 2.4 h estimate left them out).
 
+## Post-stop diagnostics E and F (requested in #16 on 2026-12-15; pre-registered 2026-12-16, before any run)
+
+**Why.** The stop rule of stage 8 ended training on this bench. On
+2026-12-15 the author of #16 raised two measurement questions about the
+stage 7–8 results that need no training: diagnostic D recovers a turn's bag
+of words from its cell, not whether the cell keeps an exact value such as
+"25 minutes" against "27 minutes" (her point 2); and the null condition
+zeroes keys and values but leaves the readers' biases, so "null" is not "no
+reader" (her point 3). Both are answered from the existing checkpoints with
+frozen Qwen: no parameter is trained, nothing is generated or judged, the
+test partition is not touched. This is not a new stage; the stop rule stands.
+
+**Diagnostic E: does a turn cell keep the exact value of a number?**
+Checkpoints: `stage7-turn` (writer from the last layer), `stage7-turn-l7`
+and `stage8-read0-3` (writer from layer 7), `best.pt`. Turns considered:
+those whose content holds exactly one number of 1–4 digits (regex
+`(?<!\d)\d{1,4}(?!\d)`; turns with no number or with several, such as dates
+or decimals, are excluded); the last turn of a session cut at the token cap
+is excluded. Per turn, the four vectors of D (turn mean, turn end, untrained
+cell, trained cell). Three measures:
+- **E1, sensitivity.** For up to three such turns per validation session
+  (user turns first), the session is re-encoded with the number's last digit
+  replaced by another digit (seed 20261216) and that turn's vectors are
+  compared with the original's: the cosine between the original and the
+  modified vector, against the mean cosine between the original vector and
+  the session's other turns; and the displacement ratio
+  ‖v_A − v_B‖ / mean ‖v_A − v_other‖. A vector that does not move (cosine
+  ≈ 1, ratio ≈ 0) has lost the value.
+- **E2, last-digit readout.** A ridge map (the D recipe: standardised
+  features, λ from {1, 10, 10², 10³, 10⁴} chosen on the held-out 20% of
+  train sessions, refit on all train turns) from the vector to the one-hot of
+  the number's last digit, fitted on the train turns with one number and
+  scored by top-1 on the validation turns with one number (original
+  sessions). Chance: the share of the most frequent digit, and 10% uniform.
+  Also by role.
+- **E3, paired discrimination.** On the E1 pairs, the E2 map must rank the
+  true last digit above the pair's other digit, for the original vector and
+  for the modified one (chance 50%); also the share of pairs where both are
+  right (chance 25%).
+- **E3b, direction of the change** (amendment 2026-12-16, after the smoke
+  test on 15 validation sessions, before the full run). In the smoke test the
+  original and the modified vector scored almost alike (cosine > 0.999), so
+  E3 came out at exactly 50% for every vector: whichever digit the context
+  favours wins for both vectors of a pair. E3b removes the context's share:
+  for each pair, the change of the map's score from the original to the
+  modified vector must be larger for the new digit than for the old one
+  (chance 50%). Prediction: above 60% for the turn end and the trained cell
+  on user turns. E3 is kept as pre-registered.
+- **Robustness of E3b** (post hoc, 2026-12-16, added after the first full
+  run and before a rerun of E that changed nothing else). In the full run the
+  E2 readout scored below the majority digit for every vector, including the
+  positive control, so the λ it chose for E3b is not trustworthy. Two numbers
+  that do not depend on that choice: E3b for every λ of the grid, each map
+  fitted on all train turns, reported with its maximum (an optimistic bound);
+  and, for Qwen's own states only, a readout-free check: the sign of the
+  cosine between the displacement (original → modified) and the difference of
+  the two digits' input embeddings (chance 50%).
+
+*Reading, fixed now.* The trained cell **keeps the value** if E2 is ≥ 3× the
+majority-digit chance and E3 ≥ 70%; **loses it** if E2 ≤ 1.5× chance or E3
+≤ 55%; partly in between. The comparison with the turn-end state says
+whether a loss is the writer's (cell far below the end state) or the state's
+(the end state itself near chance). E does not test bindings, negations or
+temporal relations.
+
+*Predictions.* Turn end at layer 7: E2 30–60% on user turns, lower on
+assistant turns (the number sits further from the turn's end); E3 ≥ 70%.
+Trained cells: within a factor of 2 of the turn end on E2, E3 ≥ 60%;
+untrained ≈ trained. E1: the cosine between the original and the modified
+vector above 0.9 for all four vectors (one digit moves a 2,048-dimensional
+state little), displacement ratio below 0.3, and the value nevertheless read
+by the linear map. Expected reading: the value is present in the cell, in a
+small component, which keeps the stage-7 conclusion (present, not used) in a
+narrower form than D stated it.
+
+**Diagnostic F: the gate without the readers.** For each of the five stage
+7–8 checkpoints (`best.pt`), on the 178 validation sessions, user-turn token
+accuracy and loss under: own / null / shuffled records (recomputed from the
+checkpoint; must match `best.json` within bf16 noise, ±0.2 points); readers
+off with the application LoRA on (the readers' residual add removed, so no
+bias path); readers off and LoRA off (plain frozen Qwen; the same number for
+every checkpoint).
+
+*Reading, fixed now.* null − (readers off, LoRA on) is the readers' bias
+path; (readers off, LoRA on) − (both off) is the LoRA's own gain; own − null
+stays the record-dependent part. Own ≈ shuffled is unchanged by F, so the
+stage 7–8 conclusion stands whatever the bias path is worth; F only says how
+the "+6–8 points of any record" splits.
+
+*Predictions.* Bias path between −1 and +2 points; LoRA gain between 0 and
++3 points; frozen Qwen 55–59%. Any record's gain over "readers off, LoRA on"
+is then 5–10 points, the same for own and shuffled.
+
+Code: `diagnose_records.py <checkpoint> --values` (E, turn writers) and
+`--conditions` (F), writing `<checkpoint>/record-diagnosis-values.json` and
+`record-diagnosis-conditions.json`; both in `run.sh diag`. GPU: about 10 min
+per checkpoint for E, 5–8 min for F.
+
+**Outcome F (2026-12-16; RESULTS.md "Post-stop diagnostics E and F").** The
+recomputed own / null / shuffled equal `best.json` to four decimals for all
+five checkpoints. The bias path is zero: null − (readers off, LoRA on) is
+−0.04, −0.04, +0.01, −0.04, +0.02 points, and the user-turn losses of the two
+conditions agree to three decimals. The LoRA alone adds +0.6 to +1.6 points
+over frozen Qwen (57.78%). So the +6–8 points that any record gives come
+from reading a real record's cells, whichever session's: the readers use the
+component shared by every cell (diagnostic D found it), not their biases.
+Own − shuffled unchanged (≤ +0.13). All five predictions held. GPU: 5 min per
+checkpoint.
+
+**Outcome E (2026-12-16; RESULTS.md same section).** The exact value is not
+in the writer's input. Validation turns with one number: 167 (148 user);
+pairs 157; majority-digit chance 40.7%. E2 failed as a test: every vector,
+the turn mean included, scored below that baseline (17–30%), so there the
+readout, not the cells, is the limit. E3 was blind (about 50% everywhere), as
+the amendment said. E3b: when one digit changes, the turn-mean state moves
+toward the new digit in 98.7% of pairs at layer 7 (81.5% at the last layer);
+the turn-end state in 40.1% / 47.8%, the untrained cells in 45.9% / 51.6%,
+the trained cells in 49.7% / 45.2% (`stage8-read0-3`: 47.8%): chance. E1:
+cosine original–modified 0.9995–1.0000 for every vector; displacement ratio
+0.03–0.05 for the states and the untrained cell, 0.008–0.014 for the trained
+cell. Robustness: no λ of the grid raises the end state or a cell above 57%
+(optimistic bound) while the turn mean stays at 82–99%; the readout-free
+alignment of the end state's displacement with the digit embeddings is
+53.5% at layer 7 (chance) and 68.2% at the last layer. By the rule above the
+loss is the state's, not the writer's. Predictions: E1 and untrained ≈
+trained held; E2 (turn end 30–60%), E3 (≥ 70%) and E3b (≥ 60% for the end
+and the trained cell) were wrong, and the expected reading "present in a
+small component" is not supported. Deviations: the first run failed on
+`stage8-read0-3` (default reader layers; fixed and rerun); the rerun with the
+robustness numbers reproduced every first-run number exactly; it was stopped
+once by the tool environment for low system memory before the stage-8
+checkpoint and completed after memory was freed. GPU: 3.5 min per checkpoint.
+
 ## Files
 
 - `run.sh <stage>` — every command of stages 0–6 in the order they were run
@@ -1031,7 +1170,10 @@ and 2.8 h (the ten full-train passes included; the 2.4 h estimate left them out)
   `eval_stage2.py` — the test conditions on the split (`--weights last.pt`
   tests the final checkpoint instead of the selected one).
   `diagnose_records.py` — are the written records session-specific, and what
-  does the writer's attention pool.
+  does the writer's attention pool; for turn writers, diagnostic D (is the
+  turn's content in the cell); `--values` and `--conditions`, the post-stop
+  diagnostics E (does the cell keep a number's exact value) and F (the gate
+  with the readers switched off).
 - `analyze.py stage0|stage1|stage2|stage5|stage6` — every analysis table:
   judged accuracies, paired bootstrap CIs, gates and the pre-declared
   criteria of each stage, per-epoch curves (stage 6:

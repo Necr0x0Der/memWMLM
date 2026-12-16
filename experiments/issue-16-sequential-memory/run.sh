@@ -1,6 +1,6 @@
 #!/bin/bash
 # Issue #16: every run of stages 0-8, in the order they were made.  Usage: run.sh <stage> [...]
-#   stages: 0 1 2 2b 3 4 5 6 7 8 8b analyze   (run.sh 6  reruns stage 6; run.sh analyze  rewrites every analysis table)
+#   stages: 0 1 2 2b 3 4 5 6 7 8 8b diag analyze   (run.sh 6  reruns stage 6; run.sh analyze  rewrites every analysis table)
 # Arguments are the ones recorded in each run's config.json and in runs/issue-16/logs/*.log (packed in
 # records/runs.jsonl; `pack_records.py unpack` restores them). One RTX 5090 (24 GB); GPU time where recorded.
 # Judging is not scripted: Claude labels every gen-*.jsonl with the stage-0 rules (README, "Stage 0") using
@@ -146,6 +146,15 @@ PYEOF
   $PY $P/eval_stage2.py --checkpoint $R/stage8-qa --weights last.pt --conditions sequential null shuffled --out $R/stage8-eval
 }
 
+diag() {  # post-stop diagnostics E and F (README): value probe on the turn writers, gate conditions with the readers off
+  for c in stage7-turn stage7-chunk stage7-turn-l7 stage8-read0-3 stage8-read12-15; do
+    $PY $P/diagnose_records.py $R/$c --conditions || echo "conditions $c FAILED"      # -> record-diagnosis-conditions.json
+  done
+  for c in stage7-turn stage7-turn-l7 stage8-read0-3; do
+    $PY $P/diagnose_records.py $R/$c --values || echo "values $c FAILED"              # -> record-diagnosis-values.json
+  done
+}
+
 analyze() {  # CPU only; reads the judged outputs, writes the tables quoted in RESULTS.md
   $PY $P/analyze.py stage0 --prompt plain                # -> runs/issue-16/analysis-plain.md
   $PY $P/analyze.py stage1                               # -> stage1-eval/analysis.md
@@ -159,6 +168,7 @@ analyze() {  # CPU only; reads the judged outputs, writes the tables quoted in R
 for s in "$@"; do
   case $s in
     0|1|2|2b|3|4|5|6|7|8|8b) "stage$s" ;;
+    diag) diag ;;
     analyze) analyze ;;
     *) echo "unknown stage: $s"; exit 1 ;;
   esac

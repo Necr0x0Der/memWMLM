@@ -19,6 +19,7 @@ number (`pack_records.py unpack`, then `run.sh analyze`).
 | 6 | Four runs from one initialization, answer loss only, final checkpoints | LoRA 61; memory 60/56/60; memory + LoRA 62/58/62; memory without the history 5/7/4; untrained 57. Criteria A, B, C all not met; cosine 0.992–0.999. | "stage 6" |
 | 7 (added 2026-12-14) | Do writers whose cells cannot collapse (one cell per turn; chunk-restricted cells) pass the reconstruction gate? | No: all three fail G exactly like the pooled writer, own +6.3/+5.9/+6.4 over null and another session's record the same. A probe finds each turn's content in its cell (top-1 25–29% of 2,041 turns, ~500× chance), so the reader ignores content the cells hold. Step B not run (stop rule). | "stage 7" |
 | 8 (added 2026-12-15) | Do readers early (layers 0–3, as #24's sidecar) or in the middle (12–15) read the turn cells the probe says hold content? | No: own +8.1 / +7.2 over null and another session's record the same (readers at 24–27: +6.4 / +6.4); own − shuffled ≤ +0.17 at any epoch. Stop rule: the frozen-Qwen cell memory on this bench ends here. | "stage 8" |
+| E, F (added 2026-12-16, no training) | Asked on #16: does a turn cell keep a number's exact value (E), and is "null" the same as "no reader" (F)? | E: when one digit changes, the turn-mean state moves toward the new digit in 98.7% of 157 pairs (layer 7), the turn-end state and the cells in 40–52% (chance): the value is lost at the writer's input, one end-of-turn state. F: readers off = null to ±0.04 points in all five runs; the +6–8 of any record is the readers reading the component shared by all cells; LoRA alone +0.6 to +1.6 over frozen Qwen (57.78). | "post-stop diagnostics E and F" |
 
 One-line conclusion: the `SessionWriter` cell memory writes the same record for
 every session under every objective tried, so it carries nothing; with the
@@ -1654,4 +1655,188 @@ by more than 0.17 point.
 ```bash
 experiments/issue-16-sequential-memory/run.sh 8     # ~5.7 h on an RTX 5090; prints the gate line of each run
 experiments/issue-16-sequential-memory/run.sh 8b    # step B; exits at once when no run passed G (not run)
+```
+
+# Issue #16, post-stop diagnostics E and F (2026-12-16)
+
+Protocol: `README.md` "Post-stop diagnostics E and F" (pre-registered
+2026-12-16 before any run; two dated amendments: E3b after the smoke test,
+the E3b robustness numbers after the first full run). Two measurements asked
+for by the author of #16 on 2026-12-15, answered from the stage 7–8
+checkpoints (`best.pt`) with frozen Qwen3-1.7B: no parameter trained,
+nothing generated or judged, the test partition untouched. Script:
+`diagnose_records.py --conditions | --values`; `run.sh diag`; outputs
+`record-diagnosis-conditions.json` and `record-diagnosis-values.json` in
+each run directory (packed in `records/runs.jsonl`); log
+`runs/issue-16/logs/diag-2026-12-16.log`.
+
+## Answer
+
+- **F.** The null condition and "readers off" are the same thing: with zero
+  keys and values the readers add nothing (−0.04 to +0.02 points; the
+  user-turn losses of the two conditions agree to three decimals). The +6–8
+  points that any record gives over null are not the readers' biases; they
+  come from attending to a real record's cells, whichever session's. The LoRA
+  alone adds +0.6 to +1.6 points over frozen Qwen (57.78). Own − shuffled is
+  unchanged.
+- **E.** The exact value of a number is not in the state the turn writer
+  reads. When one digit of a turn is changed, the turn-mean state moves
+  toward the new digit in 98.7% of pairs at layer 7 (81.5% at the last
+  layer); the turn-end state in 40–48%, the untrained and trained cells in
+  45–52%, chance. The readout of the digit itself (E2) scored below the
+  majority-digit baseline for every vector, the positive control included,
+  so it says nothing; E3 was blind to the change, as anticipated. The value
+  is lost before the writer, at the choice of one end-of-turn state per
+  turn. Diagnostic D's "content in the cells" is a bag of words, as the
+  author of #16 said, not exact values.
+
+## F: the gate without the readers (validation, 178 sessions, 58,425 user-turn tokens; user-turn token accuracy, %)
+
+| run | readers + LoRA after | own | null | shuffled | readers off, LoRA on | readers off, LoRA off | bias path | LoRA gain | own − shuffled |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `stage7-turn` | 24–27 | 64.93 | 58.60 | 64.92 | 58.64 | 57.78 | −0.04 | +0.86 | +0.01 |
+| `stage7-chunk` | 24–27 | 64.57 | 58.66 | 64.58 | 58.70 | 57.78 | −0.04 | +0.92 | −0.01 |
+| `stage7-turn-l7` | 24–27 | 64.75 | 58.36 | 64.72 | 58.35 | 57.78 | +0.01 | +0.57 | +0.03 |
+| `stage8-read0-3` | 0–3 | 66.38 | 58.33 | 66.25 | 58.37 | 57.78 | −0.04 | +0.59 | +0.13 |
+| `stage8-read12-15` | 12–15 | 66.62 | 59.44 | 66.51 | 59.42 | 57.78 | +0.02 | +1.64 | +0.11 |
+
+Bias path = null − (readers off, LoRA on); LoRA gain = (readers off, LoRA
+on) − (readers off, LoRA off). The recomputed own / null / shuffled equal
+`best.json` to four decimals in all five runs. User-turn loss: null and
+"readers off, LoRA on" agree to three decimals in every run (2.082 / 2.083,
+2.175 / 2.175, 2.275 / 2.275, 2.058 / 2.055, 2.039 / 2.039); frozen Qwen
+2.448; own 1.24–1.35, shuffled within 0.004 of own.
+
+Reading: zero keys make the readers' attention uniform over cells whose
+values are the attention bias alone; that constant, gated, contributes
+nothing measurable. A real record's cells contribute 6–8 points whether or
+not they are the session's own: the readers read the component common to
+all cells (diagnostic D: the plain cosine between trained cells is dominated
+by a component shared across sessions). The stage 7–8 conclusion is
+unchanged; the "any record" gain now has a cause.
+
+## E: does a turn cell keep the exact value of a number?
+
+Turns with exactly one 1–4-digit number: train 480 (user 432, assistant 48),
+validation 167 (148 / 19); pairs 157 (the first three such turns per
+validation session, user turns first, the last digit changed to another
+digit). Chance for the readout: the majority digit "0" is 40.7% of the
+validation turns (counts for 0–9: 68, 12, 23, 9, 2, 31, 4, 10, 5, 3);
+uniform 10%. `stage8-read0-3` shares the turn mean, turn end and untrained
+cell of `stage7-turn-l7` (same layer, same seed), so only its trained cell is
+listed.
+
+| vector | checkpoint (source layer) | E2 readout, all / user | E3 | E3b, change toward the new digit, all / user | E1 cos original–modified | cos original–other turns | displacement ratio |
+|---|---|---:|---:|---:|---:|---:|---:|
+| turn mean | `stage7-turn` (last) | 21.6 / 21.6 | 50.0 | **81.5** / 82.3 | 0.9998 | 0.883 | 0.033 |
+| turn end | " | 23.9 / 25.7 | 50.0 | 47.8 / 47.5 | 0.9995 | 0.805 | 0.047 |
+| untrained cell | " | 19.2 / 21.6 | 50.3 | 51.6 / 51.1 | 0.9995 | 0.816 | 0.046 |
+| trained cell | " | 18.6 / 20.3 | 50.3 | 45.2 / 44.7 | 0.9998 | 0.447 | 0.014 |
+| turn mean | `stage7-turn-l7` (7) | 29.9 / 32.4 | 52.9 | **98.7** / 98.6 | 0.9998 | 0.927 | 0.050 |
+| turn end | " | 19.2 / 19.6 | 49.4 | 40.1 / 40.4 | 0.9998 | 0.825 | 0.028 |
+| untrained cell | " | 19.2 / 18.2 | 50.0 | 45.9 / 44.7 | 0.9998 | 0.833 | 0.030 |
+| trained cell | " | 16.8 / 18.9 | 50.6 | 49.7 / 48.2 | 0.9999 | 0.556 | 0.008 |
+| trained cell | `stage8-read0-3` (7) | 18.0 / 20.3 | 49.7 | 47.8 / 46.1 | 1.0000 | 0.935 | 0.011 |
+
+All in %, except the cosines and the ratio. The 19 assistant turns are too
+few to report separately.
+
+Robustness (post hoc; README amendment of 2026-12-16): E3b for every λ of
+the grid, each map fitted on all train turns, with the maximum as an
+optimistic bound; and, for Qwen's states, the readout-free alignment of the
+displacement (original → modified) with the difference of the two digits'
+input embeddings (share of pairs with a positive cosine; chance 50%).
+
+| vector | checkpoint (layer) | E3b at λ = 1, 10, 10², 10³, 10⁴ | best | displacement aligned with the digit embeddings |
+|---|---|---|---:|---:|
+| turn mean | `stage7-turn` (last) | 81.5, 81.5, 80.9, 82.2, 82.2 | 82.2 | 84.7% (mean cos +0.058) |
+| turn end | " | 46.5, 45.2, 47.8, 48.4, 45.2 | 48.4 | 68.2% (+0.014) |
+| untrained cell | " | 48.4, 50.3, 49.0, 53.5, 51.6 | 53.5 | — |
+| trained cell | " | 50.3, 54.8, 56.7, 47.8, 45.2 | 56.7 | — |
+| turn mean | `stage7-turn-l7` (7) | 98.7, 98.7, 98.7, 98.7, 94.9 | 98.7 | 77.1% (+0.016) |
+| turn end | " | 40.1, 40.1, 40.1, 40.8, 40.1 | 40.8 | 53.5% (+0.002) |
+| untrained cell | " | 45.9, 46.5, 47.1, 52.9, 46.5 | 52.9 | — |
+| trained cell | " | 36.3, 41.4, 47.1, 49.7, 46.5 | 49.7 | — |
+| trained cell | `stage8-read0-3` (7) | 45.2, 51.0, 49.7, 52.9, 47.8 | 52.9 | — |
+
+No λ makes the turn end or a cell follow the digit change (optimistic bounds
+41–57%, within noise of 50% for 157 pairs, standard error about 4 points),
+while the turn mean does at every λ. The readout-free check agrees at
+layer 7 (end state 53.5%, chance; mean 77.1%). At the last layer the end
+state's displacement has a weak alignment with the digit embeddings (68.2%,
+mean cosine +0.014) that no readout picks up. The `stage8-read0-3` row comes
+from a later rerun (see Deviations) that reproduced its first-run numbers
+exactly.
+
+Reading:
+- E2 is not usable: every vector, the positive control included, scores
+  below the 40.7% majority baseline. With 480 train turns, 2,048 standardised
+  features and ten skewed classes, the linear readout does not learn the
+  digit from any vector, so E2 says nothing about the cells, and the λ it
+  chose for E3b is unreliable (hence the robustness numbers).
+- E3 is blind, as the amendment predicted: the two vectors of a pair score
+  alike, so the context's favourite digit wins for both.
+- E3b separates the vectors. The turn mean moves toward the new digit in
+  98.7% of pairs at layer 7: the digit token's own state is in the mean at
+  about 1/260 weight, and the map finds that direction. The turn end and
+  both cells do not (40–52%, chance). The end state does move when the digit
+  changes (displacement 0.03–0.05 of the distance to the session's other
+  turns, as much as the mean's), but not in a direction the readout
+  recognises as the digit. The trained cell moves least (0.008–0.014).
+- By the rule fixed in the README the loss is the state's, not the writer's:
+  the end-of-turn state itself is at chance, and the cell is a function of
+  that state. Within the limits of a linear readout fitted on 480 turns, the
+  exact value is absent from the writer's input.
+
+## Against the pre-registration
+
+- F: all five predictions held (bias path −1 to +2: −0.04 to +0.02; LoRA
+  gain 0 to +3: +0.6 to +1.6; frozen Qwen 55–59: 57.78; any record +5 to +10
+  over "readers off": +5.9 to +8.0; the same for own and shuffled: yes).
+- E: E1 held (cosine > 0.9, ratio < 0.3); untrained ≈ trained held. Wrong:
+  E2 for the turn end 30–60% on user turns (19.6%, below the baseline: the
+  readout failed); E3 ≥ 70% (50%); E3b ≥ 60% for the turn end and the
+  trained cell (40–48% and 45–50%); and the expected reading "the value is
+  present in a small component" is not supported. The opposite holds:
+  present in the turn mean, absent from the turn end and the cells.
+
+## Deviations
+
+- The first full run of E failed on `stage8-read0-3`: `value_probe` built
+  the model with the default reader layers. Fixed (the checkpoint's
+  `reader_layers` is passed, also in diagnostic D's function) and rerun for
+  that checkpoint. No other change.
+- E was then rerun to add the post-hoc robustness numbers (README
+  amendment). The reruns of `stage7-turn` and `stage7-turn-l7` completed and
+  reproduced every pre-registered number of the first run exactly. The rerun
+  of `stage8-read0-3` was first stopped by the tool environment while loading
+  the model, because the machine was low on system memory (other
+  applications), and was run again once memory was freed; it reproduced the
+  first-run numbers exactly.
+- GPU: F 5 min per checkpoint (25 min); E 3.5 min per checkpoint, run twice
+  (about 25 min).
+
+## What this supports
+
+- The author of #16 was right on both points, in the stronger form: the null
+  control hides nothing (the bias path is zero), and the cells hold a bag of
+  words, not exact values. Diagnostic D's "the content is in the cells"
+  stands for the bag of words only.
+- The failure of the turn writers is located one step earlier than stage 7
+  said: not the reader alone, but the choice of one end-of-turn state as the
+  writer's input, which does not carry the exact value in any linearly
+  readable way. A per-turn pooled state (the turn mean) keeps both the bag
+  of words (D: 94–98%) and the digit direction (E3b: 98.7%). No run follows
+  from this (stop rule).
+- The "+6–8 points of any record" is the readers reading the component
+  shared by all cells, a session-independent signal. This sharpens the
+  stage 7–8 claim without changing it.
+- Not tested: bindings, negations, temporal relations; nonlinear readouts;
+  numbers of more than one changed digit; assistant turns in any number.
+
+## Reproduction
+
+```bash
+experiments/issue-16-sequential-memory/run.sh diag   # F on five checkpoints (~25 min), E on three (~11 min)
+# writes runs/issue-16/<run>/record-diagnosis-{conditions,values}.json; no judging, no training
 ```

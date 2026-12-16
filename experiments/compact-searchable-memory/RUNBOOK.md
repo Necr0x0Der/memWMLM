@@ -219,10 +219,116 @@ optimizer/RNG нет. Прерывание процесса до конца те
 этапа; `tee` сохраняет только текстовый журнал. `--init` — инициализация весами,
 не полноценный resume. Это нужно учитывать при выборе машины и времени запуска.
 
-## 5. Продолжение — ещё 40 000 шагов
+## 5. Оценка первого этапа на 1 024 вопросах TriviaQA
 
-Первый этап должен успешно завершиться. Файл `stage1/record.pt` уже содержит
-лучшие веса по validation, а не обязательно веса последнего шага.
+После раздела 4 дождаться строки `saved` в журнале обучения. При `selected: true`
+trainer обновляет лучшие веса в памяти, а при `saved` подтверждает запись файла.
+Для оценки достаточно `stage1/record.pt`. Второй этап пока пропускаем.
+
+### 5.1. Генерация ответов на GPU
+
+Из корня репозитория в новом терминале задать переменные и проверить файлы.
+Если при обучении использовался другой каталог, указать его в `OUT`.
+
+```bash
+export OUT=runs/compact-searchable-memory/repro-24-seed0-mb4
+export DATA=runs/counterfactual/data
+export STAGE=stage1
+export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
+export CUDA_VISIBLE_DEVICES=0
+set -o pipefail
+
+ls -lh "$OUT/$STAGE/record.pt" "$DATA/eval.jsonl" runs/delta-rule/banks-v2/calibration.jsonl
+```
+
+Если все файлы на месте, запустить генерацию. На RTX 3090 начинаем с batch 16.
+Для новых весов использовать отдельный каталог результатов. При повторном запуске
+`eval.py` пропускает уже записанные ID вопросов без проверки идентичности весов.
+
+```bash
+.venv/bin/python -u experiments/issue-22-record-fidelity/eval.py \
+  --checkpoint "$OUT/$STAGE/record.pt" --data counterfactual \
+  --cf-dir "$DATA" --banks-dir runs/delta-rule/banks-v2 \
+  --conditions record,same_type_record,nonsense_record,null_record,shuffled_record,no_record,closed_book,text_passage \
+  --batch-size 16 --max-new-tokens 32 --reconstruct 64 \
+  --output-dir "$OUT/$STAGE/eval" 2>&1 | tee -a "$OUT/$STAGE/eval.log"
+```
+
+### 5.2. Подсчёт EM и follow на CPU
+
+После генерации выполнить блок ниже в том же терминале. Если ответы уже
+получены, достаточно задать переменные из начала раздела 5.1. Блок проверяет
+совпадение ID вопросов во всех восьми условиях и отдельно считает долю точных
+реконструкций первых 64 абзацев. Сводка сохраняется в `$OUT/stage1/summary.json`.
+
+```bash
+.venv/bin/python - <<'PY'
+import json, os
+from pathlib import Path
+
+stage = Path(os.environ['OUT']) / os.environ['STAGE']
+predictions = stage / 'eval'
+
+def read_rows(path):
+    return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line]
+
+def percent(rows, key):
+    return round(100 * sum(r[key] for r in rows) / len(rows), 2) if rows else None
+
+ids = [r['question_id'] for r in read_rows(Path(os.environ['DATA']) / 'eval.jsonl')]
+assert len(ids) == len(set(ids)) == 1024, 'Expected 1024 distinct eval questions'
+summary = {}
+for condition in ('record', 'same_type_record', 'nonsense_record', 'null_record',
+                  'shuffled_record', 'no_record', 'closed_book', 'text_passage'):
+    rows = read_rows(predictions / f'{condition}.jsonl')
+    assert len(rows) == len(ids) and {r['question_id'] for r in rows} == set(ids), (condition, len(rows))
+    result = {'n': len(rows), 'original_answer_em': percent(rows, 'exact_match')}
+    if condition in ('same_type_record', 'nonsense_record'):
+        valid = [r for r in rows if r['cf_valid']]
+        result.update(follow_all=percent(rows, 'cf_follow_exact_match'), n_valid=len(valid),
+                      follow_valid=percent(valid, 'cf_follow_exact_match'))
+    summary[condition] = result
+
+rec = read_rows(predictions / 'reconstructions.jsonl')
+assert [r['question_id'] for r in rec] == ids[:64], 'Check reconstruction sample'
+exact = sum(r['reconstruction'].strip() == r['passage'].strip() for r in rec)
+summary['reconstructions'] = {'n': len(rec), 'exact': exact, 'exact_percent': round(100 * exact / len(rec), 2)}
+report = json.dumps(summary, indent=2)
+(stage / 'summary.json').write_text(report + '\n', encoding='utf-8')
+print(report)
+PY
+```
+
+### 5.3. Сравнение с отчётом #24
+
+Все доли в сводке приведены в процентах. Для двух условий с заменами
+`exact_match` в консоли и `original_answer_em` в сводке показывают, как часто
+модель назвала **старый** ответ. Следование **новому** ответу измеряет
+`follow_all` по всем 1 024 вопросам. Для подмножества корректных замен
+отдельно приведены `n_valid` и `follow_valid`.
+
+| Метрика в summary.json | #24 после 40 000 шагов | #24 после продолжения |
+|---|---:|---:|
+| `record.original_answer_em` | 45,4% | 45,0% |
+| `same_type_record.follow_all` | 68,8% | 73,9% |
+| `nonsense_record.follow_all` | 77,9% | 81,2% |
+| `null_record.original_answer_em` | 8,8% | 17,4% |
+| `shuffled_record.original_answer_em` | 5,6% | 4,6% |
+
+Первый этап сравнивать прежде всего с первой колонкой результатов #24.
+Сопоставить правильную запись с пустой, чужой и текстом в контексте.
+Результаты eval служат для отчёта. Выбор весов делаем по validation.
+
+Сохранить для каждого оценённого этапа `record.pt`, `record.log.json`,
+журналы обучения и оценки, каталог `eval/` с предсказаниями и метаданными,
+`summary.json`, а также manifests, разметку типов, окружение, commit/diff
+и этот runbook.
+
+## 6. Второй этап при воспроизведении полного протокола #24
+
+Для полного повтора #24 продолжить обучение ещё 40 000 шагов от лучших весов
+первого этапа с новым оптимизатором. Для проверки A/B с весами первого этапа
+этот раздел можно пропустить.
 
 ```bash
 .venv/bin/python -u experiments/issue-22-record-fidelity/train.py \
@@ -241,55 +347,20 @@ optimizer/RNG нет. Прерывание процесса до конца те
 между ними по результатам eval. Для следующего эксперимента заранее фиксируем
 правило: меньшая `selected_val_select` из двух этапов, при равенстве — stage1.
 
-## 6. Оценка и сохранение результатов
-
-После окончания обоих этапов оценить оба для сопоставления с историей. Команда
-не обучает модель. Новый checkpoint всегда получает отдельную папку eval:
-скрипт пропускает уже записанные question IDs, не проверяя идентичность весов.
+Для оценки продолжения повторить разделы 5.1 и 5.2, заменив строку
+`export STAGE=stage1` на `export STAGE=stage2`. Результат появится в
+`$OUT/stage2/summary.json`. Чтобы собрать обе сводки в прежнем общем формате,
+после оценки обоих этапов выполнить команду ниже.
 
 ```bash
-for STAGE in stage1 stage2; do
-  .venv/bin/python -u experiments/issue-22-record-fidelity/eval.py \
-    --checkpoint "$OUT/$STAGE/record.pt" --data counterfactual \
-    --cf-dir "$DATA" --banks-dir runs/delta-rule/banks-v2 \
-    --conditions record,same_type_record,nonsense_record,null_record,shuffled_record,no_record,closed_book,text_passage \
-    --batch-size 32 --max-new-tokens 32 --reconstruct 64 \
-    --output-dir "$OUT/$STAGE/eval" 2>&1 | tee "$OUT/$STAGE/eval.log"
-done
-
 .venv/bin/python - <<'PY'
 import json, os
 from pathlib import Path
 root = Path(os.environ['OUT'])
-summary = {}
-for stage in ('stage1', 'stage2'):
-    summary[stage] = {}
-    for path in sorted((root / stage / 'eval').glob('*.jsonl')):
-        rows = [json.loads(s) for s in path.read_text().splitlines()]
-        if not rows or 'exact_match' not in rows[0]:
-            continue
-        assert len(rows) == 1024, (path, len(rows))
-        result = {'n': len(rows), 'original_answer_em': 100 * sum(r['exact_match'] for r in rows) / len(rows)}
-        if 'cf_follow_exact_match' in rows[0]:
-            result['follow_all'] = 100 * sum(r['cf_follow_exact_match'] for r in rows) / len(rows)
-            valid = [r for r in rows if r['cf_valid']]
-            result['n_valid'] = len(valid)
-            result['follow_valid'] = 100 * sum(r['cf_follow_exact_match'] for r in valid) / len(valid) if valid else None
-        summary[stage][path.stem] = result
+summary = {s: json.loads((root / s / 'summary.json').read_text()) for s in ('stage1', 'stage2')}
 (root / 'summary.json').write_text(json.dumps(summary, indent=2) + '\n')
-print(json.dumps(summary, indent=2))
 PY
 ```
-
-Для swap-условий `exact_match` — ответ на **исходный** вопрос по исходным aliases;
-следование замене находится в `cf_follow_exact_match`. Поэтому строка EM,
-напечатанная самим eval.py, не является follow rate.
-
-Сохранить оба `record.pt`, `record.log.json`, stdout logs, `summary.json`,
-per-question predictions и meta-файлы, manifests и разметку типов, окружение,
-commit/diff и этот runbook. Если менялись файлы, не попавшие в git diff
-(untracked), приложить их отдельно. Сопоставлять исторические метрики только
-после фиксации checkpoint; расхождения описывать, а не подгонять по eval.
 
 Следующий шаг — отдельный протокол A/B на validation без дообучения. Этот запуск
 ещё не проверяет несколько независимых фактов, поиск или обновление архива.

@@ -141,7 +141,8 @@ ids = {}
 for split in ('train', 'val', 'eval'):
     path = root / f'{split}.jsonl'
     assert hashlib.sha256(path.read_bytes()).hexdigest() == manifest['splits'][split]['sha256']
-    rows = [json.loads(s) for s in path.read_text().splitlines()]
+    with path.open(encoding='utf-8') as stream:
+        rows = [json.loads(line) for line in stream if line.strip()]
     assert rows
     ids[split] = {r['question_id'] for r in rows}
     assert len(ids[split]) == len(rows)
@@ -256,8 +257,8 @@ ls -lh "$OUT/$STAGE/record.pt" "$DATA/eval.jsonl" runs/delta-rule/banks-v2/calib
 
 ### 5.2. Подсчёт EM и follow на CPU
 
-После генерации выполнить блок ниже в том же терминале. Если ответы уже
-получены, достаточно задать переменные из начала раздела 5.1. Блок проверяет
+Если ответы уже получены, сразу выполнить блок ниже. В новом терминале
+по умолчанию используются пути из раздела 5.1 и этап `stage1`. Блок проверяет
 совпадение ID вопросов во всех восьми условиях и отдельно считает долю точных
 реконструкций первых 64 абзацев. Сводка сохраняется в `$OUT/stage1/summary.json`.
 
@@ -266,16 +267,28 @@ ls -lh "$OUT/$STAGE/record.pt" "$DATA/eval.jsonl" runs/delta-rule/banks-v2/calib
 import json, os
 from pathlib import Path
 
-stage = Path(os.environ['OUT']) / os.environ['STAGE']
+root = Path(os.environ.get('OUT', 'runs/compact-searchable-memory/repro-24-seed0-mb4'))
+stage = root / os.environ.get('STAGE', 'stage1')
+data = Path(os.environ.get('DATA', 'runs/counterfactual/data'))
 predictions = stage / 'eval'
 
 def read_rows(path):
-    return [json.loads(line) for line in path.read_text(encoding='utf-8').splitlines() if line]
+    # Unicode line separators inside JSON strings belong to the passage.
+    rows = []
+    with path.open(encoding='utf-8') as stream:
+        for number, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            try:
+                rows.append(json.loads(line))
+            except json.JSONDecodeError as exc:
+                raise SystemExit(f'{path}:{number}:{exc.colno} {exc.msg}') from exc
+    return rows
 
 def percent(rows, key):
     return round(100 * sum(r[key] for r in rows) / len(rows), 2) if rows else None
 
-ids = [r['question_id'] for r in read_rows(Path(os.environ['DATA']) / 'eval.jsonl')]
+ids = [r['question_id'] for r in read_rows(data / 'eval.jsonl')]
 assert len(ids) == len(set(ids)) == 1024, 'Expected 1024 distinct eval questions'
 summary = {}
 for condition in ('record', 'same_type_record', 'nonsense_record', 'null_record',

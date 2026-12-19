@@ -1,343 +1,330 @@
-# #33: обучение памяти и сравнение с RAG на GPU
+# Re-DocRED extraction training and memory-write runbook
 
-Дата: 2026-12-19. Ветка: `experiment/semantic-memory-oracle`.
-Все команды выполняются из корня репозитория в Bash через `.venv/bin/python`.
-GPU-запуски выполняет пользователь. Здесь обучение не запускалось.
+Run from the repository root in Bash. All Python commands use `.venv/bin/python`.
+The user runs GPU training. Local preparation does not train a model.
 
-Оформление и порядок взяты из
-[compact-searchable-memory/RUNBOOK.md](../compact-searchable-memory/RUNBOOK.md)
-и [probe_training/RUNBOOK.md](../issue-12-hidden-state-probes/probe_training/RUNBOOK.md).
-Протокол: [PROTOCOL.md](PROTOCOL.md); текущая проверка данных:
-[DATA_AUDIT.md](DATA_AUDIT.md).
+This is the active extraction-first experiment under issue #33. The old
+`run.py train` trains a vector interface and must not be used for this task.
+The active entry point is **`extract.py`**.
 
-## Что можно запустить сейчас
+## 1. Environment and GPU selection
 
-Исполнимый маршрут: **обучение интерфейса записи/чтения на размеченной синтетике →
-проверка автоматического поиска на ней → проверка переноса на EverMemBench**.
-Это не обучение универсальной памяти на EverMemBench. Его текущий импорт содержит
-один просмотренный проект только в `validation`; `train` и `test` пусты.
-Непосредственное обучение на нём сейчас не готово: нужны отдельные обучающие
-истории и аннотации записи, полученные без доступа к будущим вопросам/ответам.
-Не передавайте `evermem-topic01-v1` в команду `train`.
+Transfer the current branch and uncommitted/new experiment files to the GPU
+machine; `git pull` alone does not transfer uncommitted files. Keep
+`experiments/issue-22-record-fidelity/record_model.py`: only its tested LoRA linear
+wrapper is reused, not its memory architecture. Do not copy `.venv` between hosts.
 
-Обучаются writer-only LoRA, memory tokens и projector поверх замороженной
-Qwen3-1.7B. Извлечение сущностей/отношений и планирование поиска выполняет
-замороженная модель по инструкциям — эти компоненты данный trainer не обучает.
-Синтетический `graph_data.py` содержит группы, смену состава и свойств, цепочки
-связей, неизвестные сведения. Это проверка механизма; разнообразие текстов и
-повторов ограничено. Сжатие повторяющихся знаний и превосходство над RAG ещё
-предстоит проверить на целевом потоке, а не объявлять по результату синтетики.
-
-## 1. Перенос проекта и окружение
-
-На GPU-машине нужны актуальные файлы `experiments/semantic-memory-search/`,
-`experiments/issue-22-record-fidelity/record_model.py`, пакет `src/` и
-`pyproject.toml`. Новые файлы могут быть ещё не закоммичены: один `git pull`
-не переносит untracked-файлы. Перенесите их вместе с этой веткой.
-Исходные EverMemBench JSON можно перенести или скачать в разделе 7.
-`.venv` между машинами не копировать.
-
-Если `.venv` ещё нет:
+Create the environment only if it does not exist:
 
 ```bash
 python3 -m venv .venv
 ```
 
-В окружении нужен PyTorch с CUDA, совместимой с драйвером машины. Используйте
-уже рабочую CUDA-сборку. Установка проекта и настройка текущего терминала:
+Use a CUDA-enabled PyTorch build compatible with the host's driver, then:
 
 ```bash
 .venv/bin/python -m pip install -e '.[dev]'
 export PYTHONPATH="$PWD/src${PYTHONPATH:+:$PYTHONPATH}"
 export TOKENIZERS_PARALLELISM=false
+export CUDA_VISIBLE_DEVICES=0
 export OMP_NUM_THREADS=2
 export MKL_NUM_THREADS=2
-export CUDA_VISIBLE_DEVICES=0
 set -o pipefail
 
 nvidia-smi
-.venv/bin/python - <<'PY'
+.venv/bin/python - <<'PYTHON'
 import torch, transformers
 print('torch:', torch.__version__, 'transformers:', transformers.__version__)
-assert torch.cuda.is_available(), 'CUDA недоступна'
-assert torch.cuda.is_bf16_supported(), 'Нужна поддержка bf16'
+assert torch.cuda.is_available(), 'CUDA is unavailable'
+assert torch.cuda.is_bf16_supported(), 'BF16 support is required'
 print('GPU:', torch.cuda.get_device_name(0))
-print('VRAM GiB:', torch.cuda.get_device_properties(0).total_memory / 2**30)
-PY
+PYTHON
 ```
 
-Имя переменной именно **`CUDA_VISIBLE_DEVICES`**, с `S` на конце. Для физического
-GPU 1 задайте `CUDA_VISIBLE_DEVICES=1`; в командах ниже остаётся `--device cuda`:
-выбранный GPU внутри процесса становится устройством 0. Trainer однопроцессный,
-DDP и распределения модели на несколько GPU в нём нет.
+The variable is `CUDA_VISIBLE_DEVICES`, with a trailing `S`. For physical GPU 1,
+set it to `1`; keep `--device cuda` in the commands below. The trainer uses one GPU,
+not DDP. Peak VRAM has not yet been measured on a real training run.
 
-Скачать фиксированную ревизию модели заранее, при наличии сети:
+Cache the pinned model revision while network access is available:
 
 ```bash
-.venv/bin/python - <<'PY'
+.venv/bin/python - <<'PYTHON'
 from huggingface_hub import snapshot_download
 snapshot_download('Qwen/Qwen3-1.7B',
                   revision='70d244cc86ccca08cf5af4e1e306ecf908b1ad5e')
-PY
+PYTHON
 ```
 
-По умолчанию runner читает модель только из локального HF cache. Для офлайн-машины
-перенесите полный кеш этой ревизии в используемый Hugging Face cache.
-Проверка кода без обучения:
+Model loading is local-only. On an offline host, transfer the complete cached
+snapshot first. No additional PEFT dependency is required.
+
+## 2. Fetch pinned source data
+
+Repeat these environment variables in a new terminal:
 
 ```bash
-.venv/bin/python -m pytest \
-  experiments/semantic-memory-search/test_pilot.py \
-  experiments/semantic-memory-search/test_search.py \
-  experiments/semantic-memory-search/test_evermem.py -q
+export EXT_RAW=runs/semantic-memory-search/redocred/raw
+export EXT_DATA=runs/semantic-memory-search/redocred/data-v1
+export EXT_RUN=runs/semantic-memory-search/extraction-seed42-v1
+export EXT_REV=ccfb54f5ddf5836027c87badda10f6dfc56efaac
+export EXT_REL_REV=3eec8f2c6b12232e05d610b1e2758a34c566616e
 ```
 
-## 2. Каталог запуска и provenance
-
-В новом терминале повторите exports раздела 1 и задайте эти переменные.
-Для каждого нового опыта выбирайте новый `MEM_RUN`. Подкаталоги результатов
-создают сами скрипты; заранее создавать `train`, `smoke-train`, `validation`
-или `test` нельзя: они открываются с `exist_ok=False`.
+If the prepared `EXT_DATA` directory was transferred with its manifest, do not
+regenerate it. Otherwise fetch the source files, or transfer the same files from
+`runs/semantic-memory-search/redocred/raw/` on the preparation machine:
 
 ```bash
-export MEM_RUN=runs/semantic-memory-search/gpu-graph-seed42-v1
-export MEM_DATA="$MEM_RUN/graph-data"
-export MEM_EVER="$MEM_RUN/evermem-data"
+mkdir -p "$EXT_RAW"
+for filename in train_revised.json dev_revised.json test_revised.json; do
+  curl -L --fail \
+    "https://raw.githubusercontent.com/tonytan48/Re-DocRED/$EXT_REV/data/$filename" \
+    -o "$EXT_RAW/$filename" || exit 1
+done
+curl -L --fail \
+  "https://raw.githubusercontent.com/ridiculouz/TaG/$EXT_REL_REV/data/docred/rel_info.json" \
+  -o "$EXT_RAW/rel_info.json" || exit 1
+
+.venv/bin/python - <<'PYTHON'
+import hashlib, os
+from pathlib import Path
+root = Path(os.environ['EXT_RAW'])
+expected = {
+    'train_revised.json': 'c40a137a1c57f3e2daaf5ebf511eaa1518f9305ffaa3052d46271921a91826f2',
+    'dev_revised.json': '051ee1d057204a5d08ef5502beacdadf191245b5eaf0e29ec2c607cf002c016f',
+    'test_revised.json': 'ea673b7ef91e16510d7eb88863d3903e47318dc5653ef361266f27ae3b84723c',
+    'rel_info.json': '5ecf4e5e55c179fc83a3a3d19baa01efffecb26ba5edc0b4ac5a54ddf61fe3de',
+}
+for name, digest in expected.items():
+    assert hashlib.sha256((root / name).read_bytes()).hexdigest() == digest, name
+print('Pinned source hashes match')
+PYTHON
+
+.venv/bin/python experiments/semantic-memory-search/prepare_extraction.py \
+  --source "$EXT_RAW" --output "$EXT_DATA"
+```
+
+The relation dictionary is a published DocRED metadata copy in TaG, pinned
+separately. The converter records input hashes and both revisions. Output
+must not already exist. Source texts are tokenized sentences, not original
+Wikipedia HTML; both these tokens and a readable rendering are preserved.
+
+Expected conversion: **3,052 train / 500 validation / 500 test documents**,
+with **85,879 / 17,276 / 17,448 facts**. One training article (`Lark Force`) is
+excluded because its title overlaps validation. The converter protects held-out
+splits when eliminating exact-content or title overlap.
+
+Source annotations contain type conflicts and duplicate clusters. Majority
+mention type (alphabetical tie break) and merging of exactly duplicate typed
+span clusters produce 33/10/10 normalization entries. They are logged in each
+example; no document is silently dropped for these defects. If conversion counts
+or normalization counts differ, inspect the manifest before comparing results.
+
+Only tokenized document text and the fixed 96-relation/type schema enter the
+model. Titles, gold spans, gold entities, relations, source evidence labels,
+normalization records and downstream questions do not enter the prompt.
+
+## 3. Software checks and tokenization-only preflight
+
+```bash
+.venv/bin/python -m pytest experiments/semantic-memory-search/test_extraction.py -q
+
+.venv/bin/python experiments/semantic-memory-search/extract.py train \
+  --data "$EXT_DATA" --output runs/semantic-memory-search/redocred/preflight-gpu-host \
+  --dry-run --max-length 8192 --val-documents 500
+```
+
+`--dry-run` tokenizes all selected train and validation examples and writes
+`preflight.json` / `run.json`. It does not load model weights or create an
+optimizer. In the local check, maximum prompt-plus-target lengths were 5,796
+train and 5,167 validation tokens. No example was truncated. Over-limit examples
+cause an explicit failure with their IDs; they are not silently skipped.
+
+## 4. Run directory and provenance
+
+Choose a new `EXT_RUN` for each attempt. Do not create the result subdirectories:
+training/evaluation create them and reject existing destinations.
+
+```bash
 mkdir -p runs/semantic-memory-search
-mkdir "$MEM_RUN"
-git rev-parse HEAD > "$MEM_RUN/commit.txt"
-git status --short > "$MEM_RUN/git-status.txt"
-git diff --binary > "$MEM_RUN/working-tree.patch"
-.venv/bin/python -m pip freeze > "$MEM_RUN/environment.txt"
-cp experiments/semantic-memory-search/RUNBOOK.md "$MEM_RUN/RUNBOOK.md"
-
-# git diff не включает untracked-файлы; сохраняем исполняемый код отдельно.
-tar --exclude='__pycache__' --exclude='.pytest_cache' -czf "$MEM_RUN/code.tar.gz" \
+mkdir "$EXT_RUN"
+git rev-parse HEAD > "$EXT_RUN/commit.txt"
+git status --short > "$EXT_RUN/git-status.txt"
+git diff --binary > "$EXT_RUN/working-tree.patch"
+.venv/bin/python -m pip freeze > "$EXT_RUN/environment.txt"
+cp "$EXT_DATA/manifest.json" "$EXT_RUN/data-manifest.json"
+cp experiments/semantic-memory-search/RUNBOOK.md "$EXT_RUN/RUNBOOK.md"
+tar --exclude='__pycache__' --exclude='.pytest_cache' -czf "$EXT_RUN/code.tar.gz" \
   experiments/semantic-memory-search \
   experiments/issue-22-record-fidelity/record_model.py src pyproject.toml
 ```
 
-Не продолжайте с уже существующим `MEM_RUN`: выберите другое имя. Длинные
-запуски удобно выполнять в tmux. `pipefail` нужен, чтобы ошибка Python не
-скрывалась успешным завершением `tee`.
+The archive includes new files that `git diff` omits. Use a persistent terminal
+session such as tmux. `pipefail` prevents `tee` from hiding a Python failure.
 
-## 3. Синтетические данные для обучения интерфейса
+## 5. Frozen-base extraction smoke
+
+This measures the same task and schema without an adapter. It does not use gold
+entities. Eight validation documents are a smoke sample, not the full baseline.
 
 ```bash
-.venv/bin/python experiments/semantic-memory-search/graph_data.py \
-  --output "$MEM_DATA" --train 100 --validation 20 --test 40 --seed 42
+.venv/bin/python -u experiments/semantic-memory-search/extract.py evaluate \
+  --data "$EXT_DATA" --output "$EXT_RUN/base-smoke" \
+  --device cuda --split validation --limit 8 \
+  --max-length 8192 --max-new-tokens 8192 \
+  2>&1 | tee "$EXT_RUN/base-smoke.log"
+```
 
-.venv/bin/python - <<'PY'
-import hashlib, json, os
+A successful process can still produce invalid JSON or wrong spans; those are
+measured failures. Check `summary.json`, `predictions.jsonl`, and `memory.sqlite`.
+Invalid/truncated predictions retain the source episode but write no entities or
+facts. The program never substitutes the gold extraction.
+
+## 6. Training smoke, then the main run
+
+The smoke uses actual Qwen weights, eight train documents, two validation
+examples and two optimizer steps. Run this only on the GPU machine:
+
+```bash
+.venv/bin/python -u experiments/semantic-memory-search/extract.py train \
+  --data "$EXT_DATA" --output "$EXT_RUN/train-smoke" --device cuda \
+  --train-documents 8 --val-documents 2 --steps 2 --val-every 1 \
+  --rank 16 --alpha 32 --lr 2e-4 --accumulation 1 --head-chunk 128 \
+  --max-length 8192 --seed 42 \
+  2>&1 | tee "$EXT_RUN/train-smoke.log"
+
+.venv/bin/python -u experiments/semantic-memory-search/extract.py evaluate \
+  --data "$EXT_DATA" --checkpoint "$EXT_RUN/train-smoke/best.pt" \
+  --output "$EXT_RUN/trained-smoke" --device cuda --split validation --limit 8 \
+  --max-length 8192 --max-new-tokens 8192 \
+  2>&1 | tee "$EXT_RUN/trained-smoke.log"
+```
+
+Confirm `train-smoke/completed.json`, `best.pt`, and the evaluated SQLite file.
+Smoke weights are not used to initialize the main run:
+
+```bash
+.venv/bin/python -u experiments/semantic-memory-search/extract.py train \
+  --data "$EXT_DATA" --output "$EXT_RUN/train" --device cuda \
+  --rank 16 --alpha 32 --steps 2000 --lr 2e-4 --accumulation 4 \
+  --head-chunk 128 --max-length 8192 --val-every 100 --val-documents 32 --seed 42 \
+  2>&1 | tee "$EXT_RUN/train.log"
+```
+
+The base Qwen is frozen; LoRA q/k/v/o projections are active during training and
+inference. Loss is mean response-token CE per document, including EOS, averaged
+over four sampled documents per optimizer step. Prompt tokens are not targets.
+There is no QA loss, gold routing, vector writer, memory-token training or memory
+projector. AdamW uses zero weight decay and clipping 1; there is no scheduler.
+Gradient checkpointing and chunked/checkpointed output-head CE reduce memory use.
+
+Validation CE uses a fixed random sample of 32 documents; its IDs are recorded.
+Checkpoints are selected by lowest CE, including step 0. `best.pt` is atomically
+updated on improvement; `checkpoint.json` records its hash and selected step.
+`completed.json` is written only after all requested steps finish.
+
+**Resume is not implemented.** Optimizer and RNG state are not saved. A saved
+`best.pt` remains evaluable after interruption; it is not a full resume checkpoint.
+Passing `--checkpoint` to train is rejected. After OOM, keep the old logs and use
+an explicitly revised configuration and new output directory. Lowering
+`--head-chunk` may reduce output-head memory; lowering accumulation does not reduce
+per-document activation memory. Do not silently truncate documents.
+
+## 7. Full validation comparison
+
+Use exactly the same validation documents and generation limits for base and
+trained extraction:
+
+```bash
+.venv/bin/python -u experiments/semantic-memory-search/extract.py evaluate \
+  --data "$EXT_DATA" --output "$EXT_RUN/base-validation" --device cuda \
+  --split validation --max-length 8192 --max-new-tokens 8192 \
+  2>&1 | tee "$EXT_RUN/base-validation.log"
+
+.venv/bin/python -u experiments/semantic-memory-search/extract.py evaluate \
+  --data "$EXT_DATA" --checkpoint "$EXT_RUN/train/best.pt" \
+  --output "$EXT_RUN/trained-validation" --device cuda \
+  --split validation --max-length 8192 --max-new-tokens 8192 \
+  2>&1 | tee "$EXT_RUN/trained-validation.log"
+
+.venv/bin/python - <<'PYTHON'
+import json, os
 from pathlib import Path
-root = Path(os.environ['MEM_DATA'])
-manifest = json.loads((root / 'manifest.json').read_text())
-families = {}
-for split in ('train', 'validation', 'test'):
-    path = root / f'{split}.jsonl'
-    assert hashlib.sha256(path.read_bytes()).hexdigest() == manifest['files'][split]['sha256']
-    with path.open() as stream:
-        worlds = [json.loads(line) for line in stream if line.strip()]
-    assert worlds and all(w.get('has_annotations') for w in worlds)
-    families[split] = {w['family'] for w in worlds}
-    assert all(0 < q['prefix'] <= len(w['episodes']) for w in worlds for q in w['queries'])
-    print(split, 'worlds:', len(worlds), 'questions:', sum(len(w['queries']) for w in worlds))
-assert not (families['train'] & families['validation'] or
-            families['train'] & families['test'] or
-            families['validation'] & families['test'])
-PY
+root = Path(os.environ['EXT_RUN'])
+for condition in ('base-validation', 'trained-validation'):
+    report = json.loads((root / condition / 'summary.json').read_text())
+    print(condition, 'documents:', report['documents'], 'invalid:', report['invalid_rate'])
+    for name, result in report['metrics'].items():
+        print(name, {k: round(result[k], 4) for k in ('precision', 'recall', 'f1')})
+PYTHON
 ```
 
-Каждое семейство имеет два контрфактических варианта. Они остаются в одном split.
-Train содержит группы 2/3/5 участников, validation — 4/6, test — 8/12;
-названия отношений также различаются между split. Писатель не получает вопрос.
-Во время обучения правильные адреса используются для выбора записей, во время
-основной оценки адреса выбирает модель. Это различие фиксировано протоколом.
+Primary diagnostic: `relations_linked` micro F1, alongside invalid-output rate,
+entity/mention metrics and `relations_strict` F1. Linked scoring aligns predicted
+entities to gold only **after generation**, through an exact typed span shared
+with exactly one gold cluster. Ambiguous matches do not align. Strict relations
+require exact complete typed mention clusters. Duplicate aligned predictions do
+not earn extra true positives. Failed documents have zero predicted facts and
+still contribute all their gold facts to the recall denominator.
 
-## 4. Пробный GPU-запуск
+These are custom end-to-end metrics, **not official DocRED gold-entity F1**. Report
+all of them. A higher F1 is evidence about extraction, not entity matching across
+messages, memory updates, storage compression or RAG superiority. Memory-swap
+controls do not apply yet because this stage does not answer questions from memory;
+the frozen-base condition is the relevant initial control.
 
-Это две итерации обучения настоящей Qwen, проверяющие запуск; они не заменяют
-основное обучение. `--tiny` здесь не используется.
+## 8. Inspect the written memory
 
-```bash
-.venv/bin/python -u experiments/semantic-memory-search/run.py train \
-  --data "$MEM_DATA" --output "$MEM_RUN/smoke-train" \
-  --device cuda --seed 42 --memory-tokens 1 --rank 8 \
-  --steps 2 --lr 2e-4 --decode-weight 1 --val-every 1 --val-questions 2 \
-  2>&1 | tee "$MEM_RUN/smoke-train.log"
-
-.venv/bin/python -u experiments/semantic-memory-search/run.py evaluate \
-  --data "$MEM_DATA" --checkpoint "$MEM_RUN/smoke-train/best.pt" \
-  --output "$MEM_RUN/smoke-eval" --device cuda --split validation --max-worlds 2 \
-  --variants combined,semantic,symbolic,rag,rag_iterative,oracle,null,shuffled \
-  --search-mode iterative --search-steps 6 --read-batch-size 4 \
-  --budget-bytes 65536 --semantic-fraction 0.75 --read-tokens 256 --top-k 4 \
-  --parser-context-tokens 256 --parser-max-new-tokens 512 --max-new-tokens 256 \
-  2>&1 | tee "$MEM_RUN/smoke-eval.log"
-```
-
-Проверить `smoke-train/best.pt`, `checkpoint.json`, конечный `smoke-eval/summary.json`,
-отсутствие NaN/OOM. В `writes.jsonl` и `predictions.jsonl` посмотреть ошибки JSON
-и неполный поиск: успешное завершение процесса ещё не означает успешную память.
-Лучшим может оказаться шаг 0 — это допустимо, но не свидетельствует об обучении.
-
-## 5. Основное обучение с нуля
+Evaluation writes `memory.sqlite` from predictions before calculating scores.
+Every document is an independent memory namespace. The source text is preserved
+even for extraction failures. This command checks references and displays a few
+predicted facts with their source text:
 
 ```bash
-.venv/bin/python -u experiments/semantic-memory-search/run.py train \
-  --data "$MEM_DATA" --output "$MEM_RUN/train" \
-  --device cuda --seed 42 --memory-tokens 1 --rank 8 \
-  --steps 2000 --lr 2e-4 --decode-weight 1 --val-every 100 --val-questions 32 \
-  2>&1 | tee "$MEM_RUN/train.log"
-```
-
-Один шаг — один вопрос, batch-size и gradient accumulation в этом trainer нет.
-Loss = QA CE + CE чтения полного значения записи, включая условия и списки.
-Оптимизатор AdamW, clipping 1; scheduler/warm-up не реализованы. Лучший checkpoint
-выбирается по сумме этих loss на фиксированной validation-подвыборке, включая
-шаг 0. При каждом улучшении сохраняется `train/best.pt`.
-
-Итоговые файлы: `best.pt`, `checkpoint.json`, `train.jsonl`, `run.json`.
-`run.json` содержит модель/revision, prompt, hashes данных/кода, seed и число
-обучаемых параметров. 2000 шагов — пилотный бюджет, не утверждение о сходимости.
-
-**Resume нет:** optimizer/RNG не сохраняются; `--checkpoint` используется только
-при evaluate. Его передача в train не возобновляет обучение. После прерывания
-сохранившийся `best.pt` можно оценить, но завершение 2000 шагов нужно проверять
-по `train.jsonl`. При OOM сохранить лог, выбрать новый каталог и явно зафиксировать
-изменение конфигурации. Проверенной оценки требуемой VRAM пока нет.
-
-## 6. Сравнение на синтетической validation
-
-```bash
-.venv/bin/python -u experiments/semantic-memory-search/run.py evaluate \
-  --data "$MEM_DATA" --checkpoint "$MEM_RUN/train/best.pt" \
-  --output "$MEM_RUN/validation" --device cuda --split validation \
-  --variants combined,semantic,symbolic,rag,rag_iterative,oracle,null,shuffled \
-  --search-mode iterative --search-steps 6 --read-batch-size 4 \
-  --budget-bytes 65536 --semantic-fraction 0.75 --read-tokens 256 --top-k 4 \
-  --parser-context-tokens 256 --parser-max-new-tokens 512 --max-new-tokens 256 \
-  2>&1 | tee "$MEM_RUN/validation.log"
-
-.venv/bin/python experiments/semantic-memory-search/compare.py \
-  "$MEM_RUN/validation/predictions.jsonl" --candidate combined \
-  > "$MEM_RUN/validation/paired-vs-rag.json"
-```
-
-`compare.py` сравнивает совместную правильность изменённого и нетронутого фактов
-с однократным `rag`. Он не вычисляет сравнение с `rag_iterative`; его результаты
-смотрите отдельно в `summary.json`. Oracle — диагностика с правильными адресами,
-а не основной результат. `shuffled` сравнивайте с `semantic`, поскольку в нём
-отключён эпизодический буфер. У RAG нет обученного адаптера: ресурсы обучения
-систем различаются, даже при равных лимитах хранения и чтения.
-
-Для групп один пакет из четырёх записей не является ограничением числа людей:
-поиск может делать несколько чтений. Но все промежуточные чтения вместе с
-ответом должны уложиться в 256 токенов. Неполные списки и нехватку бюджета
-учитывать как ограничения этого запуска, а не скрывать.
-
-До test выберите и зафиксируйте настройки на validation. Если выполняете sweep
-из PROTOCOL.md (16/64/256 КиБ и доли 0.25/0.5/0.75), каждому варианту нужен свой
-output. Следующая команда test использует исходные 64 КиБ/0.75/256; при другом
-выборе замените соответствующие аргументы и сохраните выбор в журнале.
-
-```bash
-.venv/bin/python -u experiments/semantic-memory-search/run.py evaluate \
-  --data "$MEM_DATA" --checkpoint "$MEM_RUN/train/best.pt" \
-  --output "$MEM_RUN/test" --device cuda --split test \
-  --variants combined,semantic,symbolic,rag,rag_iterative,oracle,null,shuffled \
-  --search-mode iterative --search-steps 6 --read-batch-size 4 \
-  --budget-bytes 65536 --semantic-fraction 0.75 --read-tokens 256 --top-k 4 \
-  --parser-context-tokens 256 --parser-max-new-tokens 512 --max-new-tokens 256 \
-  2>&1 | tee "$MEM_RUN/test.log"
-
-.venv/bin/python experiments/semantic-memory-search/compare.py \
-  "$MEM_RUN/test/predictions.jsonl" --candidate combined \
-  > "$MEM_RUN/test/paired-vs-rag.json"
-```
-
-Для вывода по протоколу повторить обучение с seeds 43 и 44 в новых каталогах,
-сохраняя тот же готовый `MEM_DATA` и выбранную политику бюджетов. Один seed — пилот.
-Не перегенерировать test и не выбирать параметры по его результату.
-
-## 7. EverMemBench: подготовка полного потока
-
-Перенести два ранее проверенных исходных файла в
-`runs/semantic-memory-search/evermem-audit/`. Если их нет, скачать:
-
-```bash
-mkdir -p runs/semantic-memory-search/evermem-audit
-curl -L --fail \
-  https://huggingface.co/datasets/EverMind-AI/EverMemBench-Dynamic/resolve/main/01/dialogue.json \
-  -o runs/semantic-memory-search/evermem-audit/evermem-dialogue.json
-curl -L --fail \
-  https://huggingface.co/datasets/EverMind-AI/EverMemBench-Dynamic/resolve/main/01/qa_01.json \
-  -o runs/semantic-memory-search/evermem-audit/evermem-qa_01.json
-
-.venv/bin/python - <<'PY'
-import hashlib
+.venv/bin/python - <<'PYTHON'
+import json, os, sqlite3
 from pathlib import Path
-root = Path('runs/semantic-memory-search/evermem-audit')
-expected = {
-    'evermem-dialogue.json': '16e4fc66c47eb742cc75097ab5ea6d95e1fae8963841391e58a8e4ec35ace2dc',
-    'evermem-qa_01.json': '358e22d138e24c5e655fc2c09e7f63e22e25603a065d65c946ab30ed57884d3c',
-}
-for name, digest in expected.items():
-    assert hashlib.sha256((root / name).read_bytes()).hexdigest() == digest, name
-print('Source hashes OK')
-PY
-
-.venv/bin/python experiments/semantic-memory-search/evermem_data.py \
-  --dialogue runs/semantic-memory-search/evermem-audit/evermem-dialogue.json \
-  --qa runs/semantic-memory-search/evermem-audit/evermem-qa_01.json \
-  --output "$MEM_EVER"
+path = Path(os.environ['EXT_RUN']) / 'trained-validation' / 'memory.sqlite'
+db = sqlite3.connect(f'{path.resolve().as_uri()}?mode=ro', uri=True)
+assert not db.execute('PRAGMA foreign_key_check').fetchall()
+for table in ('episodes', 'entities', 'facts', 'extraction_status'):
+    print(table, db.execute(f'SELECT COUNT(*) FROM {table}').fetchone()[0])
+for subject, relation, obj, episode, text in db.execute('''
+    SELECT s.mentions, f.relation, o.mentions, f.episode_id, e.text
+    FROM facts f JOIN entities s ON f.subject=s.id
+    JOIN entities o ON f.object=o.id JOIN episodes e ON f.episode_id=e.id
+    ORDER BY f.id LIMIT 5
+'''):
+    print(json.loads(subject), relation, json.loads(obj), episode, text[:300])
+db.close()
+PYTHON
 ```
 
-URL `main` может измениться: при несовпадении hashes не продолжайте как будто
-это прежний корпус. Используйте сохранённые файлы или зафиксируйте новую версию
-как отдельную ревизию данных. Ожидается 10 222 сообщения и 488 вопросов.
-Писатель получает только хронологический поток текста с автором/группой/временем.
-Профили, вопросы, ответы и gold-ссылки не используются для записи. Вопросы задаются
-после полной истории. Разбивать вопросы одной истории между train/test нельзя.
+The database stores source token arrays, readable text, predicted mention spans
+with recovered surface strings, entity types and fact endpoints. It contains no
+gold relations. A schema-valid prediction can still be factually wrong; inspect
+it against its source and the held-out extraction metrics.
 
-## 8. Перенос обученного интерфейса на EverMemBench
+## 9. Held-out test and artifacts
 
-Это исследовательская оценка переноса **с синтетики**, не итог основного опыта
-обучения на EverMemBench. `--max-worlds 1` здесь не ускоряет существенно: один мир
-содержит все 10 222 сообщения. Короткого GPU smoke на этом импорте пока нет.
-Начните с проверки запуска на синтетике из раздела 4.
+Freeze configuration after validation. Run both conditions on the full test
+split, with new output directories:
 
 ```bash
-.venv/bin/python -u experiments/semantic-memory-search/run.py evaluate \
-  --data "$MEM_EVER" --checkpoint "$MEM_RUN/train/best.pt" \
-  --output "$MEM_RUN/evermem-transfer" --device cuda --split validation \
-  --variants combined,semantic,symbolic,rag,rag_iterative,null,shuffled \
-  --search-mode iterative --search-steps 6 --read-batch-size 4 \
-  --budget-bytes 65536 --semantic-fraction 0.75 --read-tokens 256 --top-k 4 \
-  --parser-context-tokens 256 --parser-max-new-tokens 512 --max-new-tokens 256 \
-  2>&1 | tee "$MEM_RUN/evermem-transfer.log"
+.venv/bin/python -u experiments/semantic-memory-search/extract.py evaluate \
+  --data "$EXT_DATA" --output "$EXT_RUN/base-test" --device cuda \
+  --split test --max-length 8192 --max-new-tokens 8192 \
+  2>&1 | tee "$EXT_RUN/base-test.log"
+
+.venv/bin/python -u experiments/semantic-memory-search/extract.py evaluate \
+  --data "$EXT_DATA" --checkpoint "$EXT_RUN/train/best.pt" \
+  --output "$EXT_RUN/trained-test" --device cuda \
+  --split test --max-length 8192 --max-new-tokens 8192 \
+  2>&1 | tee "$EXT_RUN/trained-test.log"
 ```
 
-`oracle` исключён: в этом корпусе нет аннотаций операций записи/адресов.
-Каждый автоматический вариант снова обрабатывает весь поток; кеша общей записи
-и resume оценки нет. Планируйте длительный запуск. `symbolic` хранит текстовые
-значения и помогает отделить ошибки извлечения/поиска от ошибок векторного чтения.
-
-Не применять старый `compare.py` к этому результату: парных групп вопросов из
-синтетического протокола здесь нет. В `summary.json` — строгий EM и диагностические
-метрики, в `predictions.jsonl` — все ответы. Для MCQ верный ответ — только буква;
-для открытого ответа EM не учитывает перефразирование. Поэтому общий EM не заменяет
-содержательную оценку открытых ответов. Размеченные источники включают контекст,
-и их покрытие тоже не равно правильности ответа.
-
-## 9. Что вернуть после запуска
-
-Сохранить `train.log`, `train/{best.pt,checkpoint.json,train.jsonl,run.json}`,
-каталоги оценки с `summary.json`, `predictions.jsonl`, `writes.jsonl`, `run.json`,
-manifests обоих наборов, `environment.txt`, `code.tar.gz` и копию этого runbook.
-Ошибки извлечения/поиска и неудачные попытки сохранять вместе с успешными.
-
-Для завершения целевого опыта на EverMemBench всё ещё нужны: независимое
-разбиение обучающих историй, вопросонезависимая разметка записи для trainer,
-оценка качества этой разметки, метрики обновления и сжатия, а также согласованное
-сравнение ответов. Данный runbook не объявляет эти недостающие этапы выполненными.
+Keep the data manifest, preflight report, environment/code archive, training
+logs, `best.pt`, `checkpoint.json`, `completed.json`, and each evaluation's
+`run.json`, `summary.json`, `predictions.jsonl`, and `memory.sqlite`. Repeat seeds
+43 and 44 with the same prepared data and fixed settings before making a robust
+quality claim. No automatic retraining, publication or push is part of these commands.

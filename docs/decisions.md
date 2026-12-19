@@ -413,3 +413,26 @@ The English runbook starts with a two-step smoke and a 100-step pilot, then smal
 validation with null/shuffled/full-context/no-source and counterfactual controls.
 Scaling is conditional on inspecting those results; no full benchmark generation
 or long training run is automatically scheduled.
+
+## 2026-12-20 — Main recurrent-memory training data and complete-world epochs
+
+The user requested an actual training setup rather than stopping at the small
+128-world/100-step smoke. The generator now prepares 10,000 train / 500 validation
+/ 500 test worlds with varied sizes, new-entity additions, repeated confirmations,
+changes of all four properties, multiple phrasings and group/history/chain/pair
+questions. Test has four equal profiles: standard unseen names, reserved
+four-update relation orders, 80-96-message histories and reserved wordings.
+This is a specific controlled generalization test, not general world modeling.
+
+The main budget is four shuffled world epochs (40,000 steps), rotating through
+all four state checkpoints of every world. A two-step smoke remains before it.
+Each visit samples QA plus probes and reconstructs the complete current state.
+Validation CE uses 32 fixed worlds every 500 steps, not full answer generation.
+A most-frequent-answer audit exposed a 93% false-answer shortcut in the initial
+expanded Boolean questions; group construction was adjusted before training.
+The final train majority fraction for that type is approximately 53%.
+
+Data remains in the single ignored `runs/semantic-memory-search/worlds/data`
+directory. Explicit `--replace` regenerates only the four known dataset files;
+other files/weights cause refusal. Input/checkpoint manifests reject incompatible
+previous data. No GPU training or model-quality result is claimed by this change.

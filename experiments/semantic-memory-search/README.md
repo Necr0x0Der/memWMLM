@@ -47,35 +47,47 @@ choices.
 
 ## Data and scope
 
-`worlds.py` generates 128 train / 24 validation / 24 test worlds by default.
-Each world has 4-6 people (up to 8 at test), three companies and three cities.
-Messages can mention multiple people and relations. The fixed relations are
-employer, home city, company headquarters and company director. Sequences include
-initial facts, paraphrased confirmations, a changed employer and a changed
-director. Known repeated facts keep their establishing source label.
+`worlds.py` generates 10,000 train / 500 validation / 500 test worlds by default.
+Each world has four state checkpoints and 42 QA targets, plus one counterfactual
+branch/QA. Training has 420,000 QA targets (some deliberately repeated across
+initial/repeated states), not 420,000 unique questions. Counterfactual branches
+currently serve as evaluation controls rather than training examples.
 
-Checks occur after initialization, repetition, the first update and the final
-update. Questions cover groups of varying sizes, multiple companies, condition
-intersections, employer-headquarters chains, lists of directors, counts,
-all-group comparisons and a previous employer. Explicit probes measure the
-changed employer and an untouched home city. Initial/repeated states share
-questions. An additional counterfactual stream has the same prefix/question but
-a different employer correction. Entity names are disjoint between splits;
-question and event templates are shared. There is **no held-out composition
-claim** and no claim that these names approximate unrestricted novel entities.
+Ordinary worlds have 4-12 people, 3-6 companies and 3-6 cities. Messages can mention
+multiple entities and relations. The four relations remain employer, home city,
+company headquarters and company director. Streams include initialization,
+paraphrased repeats, additions of new entities and 6-16 single-valued changes in
+varied orders. Each relation has four ordinary source phrasings. Group questions
+have two ordinary templates. Questions cover group intersections, employer/city
+and director/city chains, lists, counts, all-group comparisons, coworker pairs,
+and previous values of each relation. The Boolean groups are sampled to avoid a
+near-constant false answer; manifest answer-frequency statistics remain visible.
 
-Each generated example includes operations, current-state labels, source IDs,
-and QA targets for supervision/auditing. The writer input whitelist contains
-only the episode ID and text. Questions are only read after the relevant prefix
-has been committed; future messages are never visible to earlier checks.
+All names are disjoint between splits. Test has 125 worlds per profile:
 
-This dataset has explicit single-valued updates, a small vocabulary, and only two
-surface templates per relation. It does not cover uncertain claims, negation,
-identity ambiguity, arbitrary properties, or natural-language universality.
-Short worlds test a mechanism; the default semantic bank is larger than many of
-the source streams, so passing this experiment is **not evidence of compression**.
-Long streams, stronger lexical/compositional splits and smaller memory budgets
-are later tests, not achievements of this implementation.
+- `standard`: ordinary patterns with unseen names;
+- `new_order`: two exact four-update relation orders absent from train/validation;
+- `long_history`: 80-96 messages, up to 16 people/eight companies, 25-40 changes;
+- `new_wording`: a reserved source-clause phrasing and group-question template.
+
+These isolate specific distribution changes, not all forms of compositional
+generalization. Query specifications, operations, current-state labels and source
+IDs are supervision/audit metadata, never writer inputs. All QA answers and
+supports are checked by replaying the episode stream; tests also parse the
+rendered texts independently. Exact duplicate streams are rejected per split.
+
+The main run is four shuffled epochs (40,000 steps for 10,000 worlds). Every
+world is visited once per epoch, with state-checkpoint rotation covering all four
+states over four epochs. Each visit samples QA targets, reads probes and decodes
+the entire fact state. Validation CE uses 32 fixed worlds every 500 steps. The
+two-step smoke remains only a software check. No convergence or runtime guarantee
+is implied by this starting budget.
+
+The ontology and updates remain synthetic and explicit. Ambiguous identities,
+uncertain claims, negation, arbitrary properties and natural text are not covered.
+The default bank is often larger than source text; this does not establish
+compression. The longer streams test retention/interference beyond the initial
+smoke, not universal world modeling.
 
 ## Episodic archive and controls
 
@@ -101,3 +113,10 @@ use tiny random Qwen models for gradient flow and controlled evaluation outputs;
 they do not establish learned memory quality. No new GPU training has been run.
 A former JSON extraction score or checkpoint cannot be reported as a result of
 this vector-memory experiment.
+
+Local data preparation produced 316,719 train messages and 420,000 train QA
+targets, plus 21,000 QA targets each in validation/test. All 11,000 worlds passed
+state/answer replay and independent parsing of rendered source clauses. Full
+tokenizer preflight passed without truncation: maximum prompt+target lengths
+were 528 train, 515 validation and 704 test tokens; the longest QA target was
+179 tokens. These are preparation checks, not learned-memory results.

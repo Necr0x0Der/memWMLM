@@ -51,18 +51,23 @@ Runtime model/tokenizer loading is local-only. Do not copy `.venv` between hosts
 
 ## 2. Generate and inspect the dataset
 
-Use one data directory. If already prepared with this generator, reuse it.
-Generation rejects an existing output directory rather than replacing your data.
+Use one data directory. The command below builds the main training dataset,
+replacing the earlier small generated dataset in that same directory. `--replace`
+only accepts a directory containing exactly the four generated dataset files;
+it will refuse a directory containing weights or other files. Do not regenerate
+while training/evaluation is reading that directory. A prepared dataset can be
+transferred in full to the GPU host instead of regenerated there.
 
 ```bash
 .venv/bin/python experiments/semantic-memory-search/worlds.py \
-  --output "$MEMORY_DATA" --train 128 --validation 24 --test 24 --seed 42
+  --output "$MEMORY_DATA" --train 10000 --validation 500 --test 500 --seed 42 --replace
 
 .venv/bin/python - <<'PYTHON'
 import json, os
 from pathlib import Path
 root = Path(os.environ['MEMORY_DATA'])
-world = json.loads((root / 'train.jsonl').read_text().splitlines()[0])
+with (root / 'train.jsonl').open() as stream:
+    world = json.loads(stream.readline())
 for episode in world['episodes']:
     print(episode['id'], episode['kind'], episode['text'])
 for check in world['checks']:
@@ -72,6 +77,24 @@ for check in world['checks']:
         print(question['question'], '=>', question['answer'])
 PYTHON
 ```
+
+The dataset has **10,000 training worlds, 500 validation worlds and 500 test
+worlds**. Each world has four state checkpoints and 42 QA targets across those
+checkpoints, plus one counterfactual QA target. Thus training has 420,000 ordinary
+QA targets plus 10,000 counterfactual targets. Initial/repeated checks deliberately
+share some questions; these are not 420,000 unique phrasings. Counterfactual QA is
+currently an evaluation control, not an additional training loss.
+
+Training worlds have 4-12 people, 3-6 companies, new-entity additions, 6-16 value
+changes and repeated confirmations. Ordinary source clauses use four phrasings
+per relation; ordinary QA uses two templates per group question type. All names
+are disjoint between splits. Test has 125 worlds in each profile: ordinary unseen
+names, two reserved four-update relation orders, long histories (80-96 messages,
+up to 16 people/eight companies), and held-out clause/QA wordings. The order test
+holds out exact update-order patterns, not every possible logical composition.
+`manifest.json` records actual message counts/ranges, per-type QA counts, file
+sizes/hashes and most-frequent-answer fractions. The yes/no groups are sampled
+to reduce constant-answer shortcuts; report per-type scores, not just averages.
 
 Inspect that multiple entities/companies occur in questions, updates really
 change facts, repeats preserve state and the untouched probes retain their
@@ -85,10 +108,11 @@ The labels and operations are targets/audit metadata, never writer inputs.
 
 .venv/bin/python experiments/semantic-memory-search/run.py train \
   --data "$MEMORY_DATA" --output runs/semantic-memory-search/worlds/preflight-host \
-  --dry-run --val-worlds 24 --max-length 2048
+  --dry-run --val-worlds 500 --max-length 4096
 ```
 
-Preflight loads only the tokenizer; no model, optimizer or training. It rejects
+Preflight checks all train/validation examples and test sequence shapes. It loads
+only the tokenizer; no model, optimizer or training. It rejects
 oversized sequences and never truncates. Tests check gradients from both losses
 through recurrent memory into earlier writes, frozen base parameters, input
 separation, data consistency, multi-entity answer labels and archive generation.
@@ -125,7 +149,7 @@ Check checkpoint loading and generation on two worlds:
   --data "$MEMORY_DATA" --checkpoint "$MEMORY_RUN/smoke/best.pt" \
   --output "$MEMORY_RUN/smoke-evaluation" --device cuda --limit 2 \
   --questions-per-state 1 --conditions memory,null --decode-facts \
-  --max-new-tokens 96 --fact-max-new-tokens 1024 \
+  --max-new-tokens 256 --fact-max-new-tokens 1024 \
   2>&1 | tee "$MEMORY_RUN/smoke-evaluation.log"
 ```
 
@@ -135,7 +159,7 @@ counterfactual read. Fact decoding is longer than short QA. Every generation log
 world/stage/type, generated-token count and elapsed time. Inspect speed before
 increasing `--limit`; there is no automatic full-dataset generation.
 
-## 5. Short joint-learning pilot
+## 5. Main joint training
 
 Start fresh, not from smoke weights:
 
@@ -143,19 +167,35 @@ Start fresh, not from smoke weights:
 .venv/bin/python -u experiments/semantic-memory-search/run.py train \
   --data "$MEMORY_DATA" --output "$MEMORY_RUN/train" --device cuda \
   --organization recurrent --slots 32 --width 128 \
-  --steps 100 --val-every 20 --val-worlds 4 --questions-per-state 2 \
-  --lr 1e-4 --fact-weight 1 --max-length 2048 --seed 42 \
+  --epochs 4 --val-every 500 --val-worlds 32 --questions-per-state 2 \
+  --lr 1e-4 --fact-weight 1 --max-length 4096 --seed 42 \
   2>&1 | tee "$MEMORY_RUN/train.log"
 ```
 
-Each step samples one world and one of its four checkpoints, writes the entire
-prefix without seeing its questions, then reads that same state for sampled
-questions, diagnostic probes and complete fact reconstruction. Loss is mean QA
-CE plus fact CE (weight 1). Full gradient unrolling through the prefix is used;
-base Qwen stays frozen. This is a 100-step pilot, not a claimed convergence budget.
+The main run uses **four shuffled passes over all 10,000 worlds: 40,000 optimizer
+steps**, not 100 smoke steps. Every world is visited once per pass. The state
+checkpoint rotates so each of a world's initial, repeated, updated and final states
+is trained once across the four passes. Each step writes the complete selected
+prefix, reads sampled questions and the changed/untouched probes, and decodes the
+complete current fact state. Writer inputs contain no question or gold labels.
 
-Validation CE uses fixed worlds/checkpoints/questions, including step 0. `best.pt`
-is selected by combined CE; `last.pt` records final weights. Generation metrics
+Loss is mean QA CE plus fact CE (weight 1). Full gradient unrolling through the
+prefix is used; base Qwen stays frozen. This is a declared starting training
+budget, not a guarantee of convergence. One step contains multiple source passes
+and several read passes. Estimate runtime from the first steps and validation
+cycle on your GPU; there is no measured runtime or peak VRAM claim yet. Training
+logs step, epoch, total steps, losses, gradient norm and elapsed seconds.
+
+`--steps` is an explicit override used for the two-step smoke. Do not include it
+in the main command if you want all four epochs. Sampling questions does not
+expose every QA target on every visit; this is recorded by the fixed seed and
+sampling code. Longer histories and complete QA evaluation are separate from
+increasing the training budget.
+
+Validation CE uses 32 fixed randomly selected validation worlds and fixed
+checkpoints/questions every 500 steps, including step 0. Their IDs are saved in
+`run.json`. It does not generate answers on all 500 validation worlds each time.
+`best.pt` is selected by combined CE; `last.pt` records final weights. Generation metrics
 remain necessary to judge content fidelity. Checkpoints contain learned module
 weights, not runtime memory. Optimizer/RNG resume is not implemented.
 
@@ -167,7 +207,7 @@ weights, not runtime memory. Optimizer/RNG resume is not implemented.
   --output "$MEMORY_RUN/validation" --device cuda --split validation --limit 4 \
   --questions-per-state 2 --decode-facts \
   --conditions memory,null,shuffled,full_context,no_source \
-  --max-new-tokens 96 --fact-max-new-tokens 1024 \
+  --max-new-tokens 256 --fact-max-new-tokens 1024 \
   2>&1 | tee "$MEMORY_RUN/validation.log"
 ```
 
@@ -180,10 +220,11 @@ repeat with `--split test` and a new output directory.
 Outputs:
 
 - `predictions.jsonl`: immediately flushed per generation; includes errors and targets.
-- `summary.json`: updated after each prediction; per-type exact match, fact P/R/F1.
+- `summary.json`: updated after each prediction; per-type/stage/profile exact match and fact P/R/F1.
 - `episodes.jsonl`: original text and token IDs; not used by memory-only reads.
 - `memory.pt`: latent tensors per world/checkpoint, with world IDs and prefix lengths.
 - `run.json`: checkpoint hash, model revision, data hashes, code hashes and arguments.
+- `storage.json`: semantic-state and episodic-archive bytes.
 - `completed.json`: written only after all requested evaluation work finishes.
 
 A stopped run retains partial results but cannot resume automatically. Do not
@@ -194,15 +235,15 @@ A result better than no-source alone is insufficient.
 
 ## 7. Matched independent-record control
 
-Only after the pilot is informative, train the independent organization with
+For the organization comparison, train the independent organization with
 identical data, seed, steps, width and slots:
 
 ```bash
 .venv/bin/python -u experiments/semantic-memory-search/run.py train \
   --data "$MEMORY_DATA" --output "$MEMORY_RUN/independent-train" --device cuda \
   --organization independent --slots 32 --width 128 \
-  --steps 100 --val-every 20 --val-worlds 4 --questions-per-state 2 \
-  --lr 1e-4 --fact-weight 1 --max-length 2048 --seed 42 \
+  --epochs 4 --val-every 500 --val-worlds 32 --questions-per-state 2 \
+  --lr 1e-4 --fact-weight 1 --max-length 4096 --seed 42 \
   2>&1 | tee "$MEMORY_RUN/independent-train.log"
 
 .venv/bin/python -u experiments/semantic-memory-search/run.py evaluate \
@@ -210,16 +251,18 @@ identical data, seed, steps, width and slots:
   --output "$MEMORY_RUN/independent-validation" --device cuda --split validation --limit 4 \
   --questions-per-state 2 --decode-facts \
   --conditions memory,null,shuffled,full_context,no_source \
-  --max-new-tokens 96 --fact-max-new-tokens 1024 \
+  --max-new-tokens 256 --fact-max-new-tokens 1024 \
   2>&1 | tee "$MEMORY_RUN/independent-validation.log"
 ```
 
 Both banks contain 32 x 128 float32 values; reader capacity is matched, module
 parameter counts are recorded and are not identical. The episodic archive and
-prefix metadata are additional storage. Default worlds do not exceed the memory
-budget in raw bytes: this pilot cannot establish compression. It also does not
+prefix metadata are additional storage. The semantic bank is not guaranteed to
+be smaller than source text: this setup cannot establish compression. It also does not
 establish learned source-pointer allocation, unrestricted identity resolution,
 uncertain updates or natural-language generalization.
 
-Do not extend training automatically. First inspect whether the mechanism works,
-then choose longer runs, tighter budgets and harder data with explicit controls.
+Report results by test profile as well as by question type. The test set is for
+final evaluation after validation-based choices; do not choose hyperparameters
+on its new-order, long-history or new-wording scores. Generated data lives under
+ignored `runs/`; Git transfers the generator and runbook, not the dataset files.

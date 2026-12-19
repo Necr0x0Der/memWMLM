@@ -20,7 +20,8 @@ FACT_PROMPT = ('Recover all currently known facts from memory. Return a JSON arr
                'A repeated confirmation keeps the episode that established the current value.')
 ANSWER_PROMPT = ('Answer from memory only. Return one JSON value: a sorted array of distinct '
                  'names for a list question, a string for a name or city, an integer for a count, '
-                 'or true/false for a yes/no question. Do not explain.\nQuestion: ')
+                 'true/false for a yes/no question, or a sorted array of sorted two-name arrays '
+                 'for a pair question. Do not explain.\nQuestion: ')
 
 
 @dataclass

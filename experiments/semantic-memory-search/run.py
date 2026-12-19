@@ -2,6 +2,7 @@
 import argparse
 from collections import defaultdict
 from dataclasses import asdict
+from functools import lru_cache
 import json
 from pathlib import Path
 import random
@@ -49,19 +50,51 @@ def objective(model, tok, world, check, questions_per_state, seed, fact_weight):
 
 def preflight(tok, rows, max_length):
     longest_source = longest_answer = longest_facts = 0
+    longest_answer_target = longest_fact_target = longest_context = 0
     max_episode_count = 0
-    for world in rows:
+    @lru_cache(maxsize=8192)
+    def prefix_length(text):
+        return len(prompt(tok, text))
+    @lru_cache(maxsize=8192)
+    def target_length(text):
+        return len(tok(text, add_special_tokens=False)['input_ids'])+1
+    for world_index, world in enumerate(rows):
+        if world_index and world_index % 1000 == 0:
+            print(compact({'preflight_worlds': world_index, 'total': len(rows)}), flush=True)
         max_episode_count = max(max_episode_count, len(world['episodes']))
         for episode in world['episodes'] + world['counterfactual']['episodes']:
             longest_source = max(longest_source, len(source_ids(tok, episode)))
         for check in world['checks']:
-            longest_facts = max(longest_facts, len(prompt(tok, FACT_PROMPT))+len(encoded_target(tok, check['facts'])))
+            n = target_length(compact(check['facts']))
+            longest_fact_target = max(longest_fact_target, n)
+            longest_facts = max(longest_facts, prefix_length(FACT_PROMPT)+n)
             for q in check['questions'] + check['probes']:
-                longest_answer = max(longest_answer, len(prompt(tok, ANSWER_PROMPT+q['question']))+len(encoded_target(tok, q['answer'])))
+                n = target_length(compact(q['answer']))
+                longest_answer_target = max(longest_answer_target, n)
+                longest_answer = max(longest_answer, prefix_length(ANSWER_PROMPT+q['question'])+n)
+        # Conservative full-context bound: whole stream plus the longest local QA.
+        source = '\n'.join(f"Episode {e['id']}: {e['text']}" for e in world['episodes'])
+        longest_context = max(longest_context, len(tok(source, add_special_tokens=False)['input_ids']))
     if max(longest_source, longest_answer, longest_facts) > max_length:
         raise ValueError(f'No truncation permitted: source={longest_source}, answer={longest_answer}, facts={longest_facts} > {max_length}')
     return dict(worlds=len(rows), source_max=longest_source, answer_max=longest_answer,
-                facts_max=longest_facts, max_episodes=max_episode_count)
+                facts_max=longest_facts, max_episodes=max_episode_count,
+                answer_target_max=longest_answer_target, fact_target_max=longest_fact_target,
+                full_context_upper_bound=longest_context+longest_answer)
+
+
+def training_schedule(rows, epochs, steps, seed):
+    """Shuffle complete world passes; rotate state checkpoints across passes."""
+    total = steps if steps is not None else epochs*len(rows)
+    rng = random.Random(seed)
+    order, epoch = [], -1
+    for step in range(total):
+        if step % len(rows) == 0:
+            epoch += 1
+            order = list(range(len(rows)))
+            rng.shuffle(order)
+        index = order[step % len(rows)]
+        yield epoch, index, (index+epoch) % len(rows[index]['checks'])
 
 
 def metadata(args, manifest, cfg):
@@ -81,20 +114,26 @@ def checkpoint_save(path, model, meta, step, metric):
 
 
 def train(args):
-    if args.steps < 1 or args.val_every < 1 or args.fact_weight <= 0 or args.questions_per_state < 1:
+    if (args.steps is not None and args.steps < 1) or args.epochs < 1 or args.val_every < 1 or args.val_worlds < 1 or args.fact_weight <= 0 or args.questions_per_state < 1:
         raise ValueError('positive steps, validation frequency, fact weight and questions are required')
     rows, manifest = load(args.data, 'train')
     validation, _ = load(args.data, 'validation')
-    validation = validation[:args.val_worlds]
+    validation = random.Random(args.seed).sample(validation, min(args.val_worlds, len(validation)))
     if not validation:
         raise ValueError('empty validation')
     torch.manual_seed(args.seed)
-    rng = random.Random(args.seed)
+    total_steps = args.steps if args.steps is not None else args.epochs*len(rows)
+    schedule = iter(training_schedule(rows, args.epochs, args.steps, args.seed))
     tok = tokenizer()
     report = {s: preflight(tok, data, args.max_length) for s, data in [('train', rows), ('validation', validation)]}
+    if args.dry_run:
+        test_rows, _ = load(args.data, 'test')
+        report['test_shapes_only'] = preflight(tok, test_rows, args.max_length)
     cfg = Config(slots=args.slots, width=args.width, organization=args.organization)
     args.output.mkdir(parents=True, exist_ok=False)
     meta = metadata(args, manifest, cfg)
+    meta['training_steps'] = total_steps
+    meta['validation_ids'] = [w['id'] for w in validation]
     dump(args.output/'run.json', meta)
     dump(args.output/'preflight.json', report)
     print(compact(report), flush=True)
@@ -109,11 +148,12 @@ def train(args):
     start = time.monotonic()
     try:
         with (args.output/'metrics.jsonl').open('w', buffering=1) as log:
-            for step in range(args.steps+1):
+            for step in range(total_steps+1):
                 if step:
                     model.train()
-                    world = rng.choice(rows)
-                    check = rng.choice(world['checks'])
+                    epoch, index, check_index = next(schedule)
+                    world = rows[index]
+                    check = world['checks'][check_index]
                     optimizer.zero_grad(set_to_none=True)
                     loss, losses = objective(model, tok, world, check, args.questions_per_state, args.seed+step, args.fact_weight)
                     if not torch.isfinite(loss):
@@ -121,11 +161,12 @@ def train(args):
                     loss.backward()
                     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
                     optimizer.step()
-                    record = dict(step=step, world=world['id'], after=check['after'], loss=float(loss.detach()),
+                    record = dict(step=step, epoch=epoch+1, total_steps=total_steps,
+                                  world=world['id'], after=check['after'], loss=float(loss.detach()),
                                   grad_norm=float(norm), elapsed_seconds=time.monotonic()-start, **losses)
                     log.write(compact(record)+'\n')
                     print(compact(record), flush=True)
-                if step % args.val_every == 0 or step == args.steps:
+                if step % args.val_every == 0 or step == total_steps:
                     model.eval()
                     with torch.no_grad():
                         # One fixed checkpoint per world, cycling across temporal stages.
@@ -140,8 +181,8 @@ def train(args):
                         best = value
                         checkpoint_save(args.output/'best.pt', model, meta, step, best)
                         dump(args.output/'checkpoint.json', {'step': step, 'validation_ce': best, 'sha256': digest(args.output/'best.pt')})
-            checkpoint_save(args.output/'last.pt', model, meta, args.steps, value)
-        dump(args.output/'completed.json', {'steps': args.steps, 'best_validation_ce': best})
+            checkpoint_save(args.output/'last.pt', model, meta, total_steps, value)
+        dump(args.output/'completed.json', {'steps': total_steps, 'best_validation_ce': best})
     finally:
         model.close()
 
@@ -178,6 +219,8 @@ def summarize(records):
         groups[f'{r["condition"]}/{r["kind"]}'].append(r)
         if 'stage' in r:
             groups[f'{r["condition"]}/{r["stage"]}/{r["kind"]}'].append(r)
+        if 'profile' in r:
+            groups[f'{r["condition"]}/profile={r["profile"]}/{r["kind"]}'].append(r)
     report = {}
     for key, rows in groups.items():
         value = {'examples': len(rows), 'invalid': sum(r['error'] is not None for r in rows)}
@@ -207,7 +250,11 @@ def evaluate(args):
         raise ValueError('checkpoint data manifest differs')
     cfg = Config(**cp['metadata']['config'])
     tok = tokenizer()
-    preflight(tok, rows, args.max_length)
+    check = preflight(tok, rows, args.max_length)
+    if check['answer_target_max'] > args.max_new_tokens or (args.decode_facts and check['fact_target_max'] > args.fact_max_new_tokens):
+        raise ValueError(f'Generation limit cannot fit some gold targets: {check}')
+    if 'full_context' in args.conditions.split(',') and check['full_context_upper_bound']+args.max_new_tokens > args.max_length:
+        raise ValueError(f'Full-context reference needs a larger --max-length; conservative preflight: {check}')
     args.output.mkdir(parents=True, exist_ok=False)
     dump(args.output/'run.json', {**metadata(args, manifest, cfg), 'checkpoint_sha256': digest(args.checkpoint)})
     model = load_system(args.device, cfg).eval()
@@ -249,7 +296,7 @@ def evaluate(args):
                     raise ValueError('generation context exceeds configured limit')
                 tokens, ended = model.generate(memory, prefix, maximum, tok.eos_token_id, kind)
                 pred, raw, error = parse_output(tok, tokens, ended)
-                row = dict(world=world['id'], stage=label, condition=condition,
+                row = dict(world=world['id'], profile=world.get('profile', 'standard'), stage=label, condition=condition,
                            kind='facts' if kind == 'facts' else q['kind'], question=q.get('question'),
                            target=q['answer'], prediction=pred, raw=raw, error=error,
                            generated_tokens=len(tokens), elapsed_seconds=time.monotonic()-start)
@@ -293,15 +340,16 @@ def main():
         q.add_argument('--output', type=Path, required=True)
         q.add_argument('--device', default='cuda')
         q.add_argument('--seed', type=int, default=42)
-        q.add_argument('--max-length', type=int, default=2048)
+        q.add_argument('--max-length', type=int, default=4096)
         q.add_argument('--questions-per-state', type=int, default=2)
         if command == 'train':
             q.add_argument('--organization', choices=['recurrent', 'independent'], default='recurrent')
             q.add_argument('--slots', type=int, default=32)
             q.add_argument('--width', type=int, default=128)
-            q.add_argument('--steps', type=int, default=100)
-            q.add_argument('--val-every', type=int, default=20)
-            q.add_argument('--val-worlds', type=int, default=4)
+            q.add_argument('--steps', type=int, default=None, help='Explicit step cap overrides --epochs (for smoke or deliberate budget changes)')
+            q.add_argument('--epochs', type=int, default=4)
+            q.add_argument('--val-every', type=int, default=500)
+            q.add_argument('--val-worlds', type=int, default=32)
             q.add_argument('--lr', type=float, default=1e-4)
             q.add_argument('--fact-weight', type=float, default=1.)
             q.add_argument('--dry-run', action='store_true')
@@ -309,7 +357,7 @@ def main():
             q.add_argument('--checkpoint', type=Path, required=True)
             q.add_argument('--split', choices=['validation', 'test'], default='validation')
             q.add_argument('--limit', type=int, default=4)
-            q.add_argument('--max-new-tokens', type=int, default=96)
+            q.add_argument('--max-new-tokens', type=int, default=256)
             q.add_argument('--fact-max-new-tokens', type=int, default=1024)
             q.add_argument('--decode-facts', action='store_true')
             q.add_argument('--conditions', default='memory,null,shuffled,full_context,no_source')

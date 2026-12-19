@@ -143,7 +143,7 @@ def load_split(data, split):
     data = Path(data)
     manifest = json.loads((data / "manifest.json").read_text())
     if manifest["schema"] != DATA_SCHEMA or manifest["prompt_version"] != PROMPT_VERSION:
-        raise ValueError("incompatible extraction dataset; regenerate with the current converter into data-v2")
+        raise ValueError("incompatible extraction dataset; regenerate with the current converter")
     if sha(data / manifest["quarantine"]["file"]) != manifest["quarantine"]["sha256"]:
         raise ValueError("quarantine differs from manifest")
     path = data / f"{split}.jsonl"

@@ -3,9 +3,8 @@
 Run from the repository root in Bash. All Python commands use `.venv/bin/python`.
 The user runs GPU training. Local preparation does not train a model.
 
-This is the active extraction-first experiment under issue #33. The old
-`run.py train` trains a vector interface and must not be used for this task.
-The active entry point is **`extract.py`**.
+This is the extraction-first experiment under issue #33.
+The entry point is **`extract.py`**.
 
 ## 1. Environment and GPU selection
 
@@ -64,8 +63,8 @@ Repeat these environment variables in a new terminal:
 
 ```bash
 export EXT_RAW=runs/semantic-memory-search/redocred/raw
-export EXT_DATA=runs/semantic-memory-search/redocred/data-v2
-export EXT_RUN=runs/semantic-memory-search/extraction-seed42-v2
+export EXT_DATA=runs/semantic-memory-search/redocred/data
+export EXT_RUN=runs/semantic-memory-search/extraction-seed42
 export EXT_REV=ccfb54f5ddf5836027c87badda10f6dfc56efaac
 export EXT_REL_REV=3eec8f2c6b12232e05d610b1e2758a34c566616e
 ```
@@ -125,15 +124,13 @@ still stop preparation rather than being silently skipped.
 
 This is a deterministic filtered subset, not a manually corrected or guaranteed
 error-free dataset. Evaluation covers the retained 490-document splits; do not
-compare it directly with old 500-document results or official benchmark scores.
+compare it directly with full 500-document results or official benchmark scores.
 The exclusion rule is fixed before model evaluation and does not depend on its
 predictions. Keep the quarantine file for later manual review.
 
-**Migration:** regenerate into `data-v2`; do not overwrite or reuse `data-v1`.
-The loader rejects the old majority-normalized data schema, and evaluation rejects
-checkpoints from that schema. Use new run directories and train a fresh adapter.
-A transferred dataset must contain the complete v2 directory, including
-`quarantine.jsonl`. Verify it before training:
+Use `runs/semantic-memory-search/redocred/data` for prepared data. A transferred
+dataset must contain the complete directory, including `quarantine.jsonl`.
+Verify it before training:
 
 ```bash
 .venv/bin/python - <<'PYTHON'
@@ -151,7 +148,7 @@ assert manifest['quarantine']['documents'] == {'train': 33, 'validation': 10, 't
 for line in (root / 'quarantine.jsonl').read_text().splitlines():
     row = json.loads(line)
     print(row['split'], row['title'], row['issues'])
-print('Prepared v2 counts and hashes match')
+print('Prepared data counts and hashes match')
 PYTHON
 ```
 
@@ -165,7 +162,7 @@ quarantine records and downstream questions do not enter the prompt.
 .venv/bin/python -m pytest experiments/semantic-memory-search/test_extraction.py -q
 
 .venv/bin/python experiments/semantic-memory-search/extract.py train \
-  --data "$EXT_DATA" --output runs/semantic-memory-search/redocred/preflight-data-v2-gpu-host \
+  --data "$EXT_DATA" --output runs/semantic-memory-search/redocred/preflight \
   --dry-run --max-length 8192 --val-documents 490
 ```
 

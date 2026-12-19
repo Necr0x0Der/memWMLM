@@ -69,7 +69,7 @@ fails. No automatic merging across documents or destructive fact updates occur.
 
 ## Prepared data and limits
 
-The v2 prepared subset contains 3,019 train documents, 490 validation and 490 test,
+The prepared subset contains 3,019 train documents, 490 validation and 490 test,
 with 85,079 / 16,918 / 17,109 facts. One training article overlaps validation by
 title and is excluded from training. Another 33/10/10 documents are quarantined
 for conflicting entity types or exactly duplicate typed-span clusters. No types
@@ -79,8 +79,8 @@ Held-out documents remain reserved against training overlap even if quarantined.
 
 These checks address known defects, not every possible annotation error. Results
 apply to the filtered subsets, not the original 500-document evaluation splits.
-Old `data-v1` files and checkpoints are incompatible: regenerate into `data-v2`
-and train a fresh adapter using the runbook. Do not mix results across versions.
+Prepared data lives in `runs/semantic-memory-search/redocred/data`.
+Follow the runbook to prepare it and train the adapter.
 
 Entity matching across messages, updates, retrieval, and QA comparison against
 RAG remain subsequent stages. Successful extraction and database writes do not

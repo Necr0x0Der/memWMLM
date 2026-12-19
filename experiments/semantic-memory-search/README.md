@@ -12,7 +12,7 @@ GPU machine. Local work runs data checks and software tests only.
 ## Active implementation
 
 - `prepare_extraction.py`: validates and converts source splits; records hashes,
-  relation vocabulary, annotation normalizations, and overlap removal.
+  relation vocabulary, annotation quarantine, and overlap removal.
 - `extraction_schema.py`: question-free input schema, output validation, custom
   end-to-end precision/recall/F1, and SQLite episode/entity/fact storage.
 - `extract.py`: response-only LoRA training of the extractor, validation checkpoint
@@ -69,13 +69,18 @@ fails. No automatic merging across documents or destructive fact updates occur.
 
 ## Prepared data and limits
 
-The pinned release yields 3,052 train documents, 500 validation and 500 test.
-One training article overlaps validation by title and is excluded from training.
-There are 33/10/10 logged annotation normalizations: conflicting cluster types
-use majority vote with alphabetical ties; exactly duplicate typed span clusters
-are merged. No document is dropped for these annotation defects. These choices
-are explicit preprocessing, not claims that the source labels are error-free.
-The manifest and per-document metadata record the changes.
+The v2 prepared subset contains 3,019 train documents, 490 validation and 490 test,
+with 85,079 / 16,918 / 17,109 facts. One training article overlaps validation by
+title and is excluded from training. Another 33/10/10 documents are quarantined
+for conflicting entity types or exactly duplicate typed-span clusters. No types
+are guessed and no entity clusters are merged. `quarantine.jsonl` preserves their
+full source annotations and reasons; the manifest records counts and its hash.
+Held-out documents remain reserved against training overlap even if quarantined.
+
+These checks address known defects, not every possible annotation error. Results
+apply to the filtered subsets, not the original 500-document evaluation splits.
+Old `data-v1` files and checkpoints are incompatible: regenerate into `data-v2`
+and train a fresh adapter using the runbook. Do not mix results across versions.
 
 Entity matching across messages, updates, retrieval, and QA comparison against
 RAG remain subsequent stages. Successful extraction and database writes do not
@@ -84,7 +89,7 @@ runbook under the scope of issue #33; no new model-quality result is claimed.
 
 ## Local verification
 
-All 11 extraction tests pass, including the end-to-end evaluation/storage path
+All 15 extraction tests pass, including the end-to-end evaluation/storage path
 with controlled model output and a tiny random-model gradient-path check without
 an optimizer step. Full train/validation tokenization preflight passes at 8,192
 tokens (maximum lengths 5,796 / 5,167). Prepared data and reports are under

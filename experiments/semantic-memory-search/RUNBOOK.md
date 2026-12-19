@@ -64,8 +64,8 @@ Repeat these environment variables in a new terminal:
 
 ```bash
 export EXT_RAW=runs/semantic-memory-search/redocred/raw
-export EXT_DATA=runs/semantic-memory-search/redocred/data-v1
-export EXT_RUN=runs/semantic-memory-search/extraction-seed42-v1
+export EXT_DATA=runs/semantic-memory-search/redocred/data-v2
+export EXT_RUN=runs/semantic-memory-search/extraction-seed42-v2
 export EXT_REV=ccfb54f5ddf5836027c87badda10f6dfc56efaac
 export EXT_REL_REV=3eec8f2c6b12232e05d610b1e2758a34c566616e
 ```
@@ -109,20 +109,55 @@ separately. The converter records input hashes and both revisions. Output
 must not already exist. Source texts are tokenized sentences, not original
 Wikipedia HTML; both these tokens and a readable rendering are preserved.
 
-Expected conversion: **3,052 train / 500 validation / 500 test documents**,
-with **85,879 / 17,276 / 17,448 facts**. One training article (`Lark Force`) is
-excluded because its title overlaps validation. The converter protects held-out
-splits when eliminating exact-content or title overlap.
+Expected conversion: **3,019 train / 490 validation / 490 test documents**,
+with **85,079 / 16,918 / 17,109 facts**. One training article (`Lark Force`) is
+excluded because its title overlaps validation. Held-out titles and content stay
+reserved even when their documents are quarantined.
 
-Source annotations contain type conflicts and duplicate clusters. Majority
-mention type (alphabetical tie break) and merging of exactly duplicate typed
-span clusters produce 33/10/10 normalization entries. They are logged in each
-example; no document is silently dropped for these defects. If conversion counts
-or normalization counts differ, inspect the manifest before comparing results.
+The converter excludes entire documents with conflicting entity types or exactly
+duplicate typed-span clusters. It does **not** choose types by majority vote,
+break ties alphabetically, or merge entity clusters. It quarantines **33 train /
+10 validation / 10 test documents**: respectively 29/9/9 type conflicts and 4/1/1
+duplicate clusters. `quarantine.jsonl` preserves each excluded document's full
+source annotation, split, source index, ID, title and detected issues. The
+manifest records its hash and per-split counts. Unexpected conversion errors
+still stop preparation rather than being silently skipped.
+
+This is a deterministic filtered subset, not a manually corrected or guaranteed
+error-free dataset. Evaluation covers the retained 490-document splits; do not
+compare it directly with old 500-document results or official benchmark scores.
+The exclusion rule is fixed before model evaluation and does not depend on its
+predictions. Keep the quarantine file for later manual review.
+
+**Migration:** regenerate into `data-v2`; do not overwrite or reuse `data-v1`.
+The loader rejects the old majority-normalized data schema, and evaluation rejects
+checkpoints from that schema. Use new run directories and train a fresh adapter.
+A transferred dataset must contain the complete v2 directory, including
+`quarantine.jsonl`. Verify it before training:
+
+```bash
+.venv/bin/python - <<'PYTHON'
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, 'experiments/semantic-memory-search')
+from prepare_extraction import load_split
+root = Path(os.environ['EXT_DATA'])
+expected = {'train': (3019, 85079), 'validation': (490, 16918), 'test': (490, 17109)}
+for split, (documents, facts) in expected.items():
+    rows, manifest = load_split(root, split)
+    assert len(rows) == documents, split
+    assert sum(len(row['target']['facts']) for row in rows) == facts, split
+assert manifest['quarantine']['documents'] == {'train': 33, 'validation': 10, 'test': 10}
+for line in (root / 'quarantine.jsonl').read_text().splitlines():
+    row = json.loads(line)
+    print(row['split'], row['title'], row['issues'])
+print('Prepared v2 counts and hashes match')
+PYTHON
+```
 
 Only tokenized document text and the fixed 96-relation/type schema enter the
 model. Titles, gold spans, gold entities, relations, source evidence labels,
-normalization records and downstream questions do not enter the prompt.
+quarantine records and downstream questions do not enter the prompt.
 
 ## 3. Software checks and tokenization-only preflight
 
@@ -130,8 +165,8 @@ normalization records and downstream questions do not enter the prompt.
 .venv/bin/python -m pytest experiments/semantic-memory-search/test_extraction.py -q
 
 .venv/bin/python experiments/semantic-memory-search/extract.py train \
-  --data "$EXT_DATA" --output runs/semantic-memory-search/redocred/preflight-gpu-host \
-  --dry-run --max-length 8192 --val-documents 500
+  --data "$EXT_DATA" --output runs/semantic-memory-search/redocred/preflight-data-v2-gpu-host \
+  --dry-run --max-length 8192 --val-documents 490
 ```
 
 `--dry-run` tokenizes all selected train and validation examples and writes
@@ -323,7 +358,7 @@ split, with new output directories:
   2>&1 | tee "$EXT_RUN/trained-test.log"
 ```
 
-Keep the data manifest, preflight report, environment/code archive, training
+Keep the data manifest, `quarantine.jsonl`, preflight report, environment/code archive, training
 logs, `best.pt`, `checkpoint.json`, `completed.json`, and each evaluation's
 `run.json`, `summary.json`, `predictions.jsonl`, and `memory.sqlite`. Repeat seeds
 43 and 44 with the same prepared data and fixed settings before making a robust

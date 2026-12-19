@@ -44,13 +44,58 @@ def test_targets_titles_questions_and_labels_cannot_change_prompt():
     assert "NEVER_INCLUDE" not in json.dumps(messages(b, RELATIONS, TYPES))
 
 
-def test_converter_preserves_conflicts_in_audit():
+@pytest.mark.parametrize("defect", ["type_tie", "type_majority", "duplicate"])
+def test_converter_rejects_ambiguous_annotations(defect):
     raw = source()
-    raw["vertexSet"][0][1]["type"] = "ORG"
-    raw["vertexSet"].append(copy.deepcopy(raw["vertexSet"][1]))
-    doc = convert_document(raw, RELATIONS, TYPES)
-    assert len(doc["annotation_normalizations"]) == 2
-    assert len(doc["target"]["entities"]) == 3
+    if defect == "duplicate":
+        raw["vertexSet"].append(copy.deepcopy(raw["vertexSet"][1]))
+    else:
+        raw["vertexSet"][0][1]["type"] = "ORG"
+        if defect == "type_majority":
+            raw["vertexSet"][0].append(copy.deepcopy(raw["vertexSet"][0][0]))
+    original = copy.deepcopy(raw)
+    with pytest.raises(ValueError, match="ambiguous annotations"):
+        convert_document(raw, RELATIONS, TYPES)
+    assert raw == original
+
+
+def test_quarantine_preserves_source_and_reserves_heldout_overlap(tmp_path):
+    rawdir = tmp_path / "raw"
+    rawdir.mkdir()
+    heldout = source("heldout")
+    heldout["vertexSet"][0][1]["type"] = "ORG"
+    training_copy = source("heldout")
+    training_copy["sents"][0][0] = "Jane"  # Title-only overlap with excluded validation.
+    duplicate = source("duplicate")
+    duplicate["sents"][0][0] = "Kate"
+    duplicate["vertexSet"].append(copy.deepcopy(duplicate["vertexSet"][1]))
+    clean = source("clean")
+    clean["sents"][0][0] = "Mary"
+    for name, docs in [("train_revised.json", [training_copy, duplicate, clean]),
+                       ("dev_revised.json", [heldout]), ("test_revised.json", [])]:
+        (rawdir / name).write_text(json.dumps(docs))
+    (rawdir / "rel_info.json").write_text(json.dumps(RELATIONS))
+    out = tmp_path / "prepared"
+    manifest = prepare(rawdir, out)
+    assert manifest["quarantine"]["documents"] == {"train": 1, "validation": 1, "test": 0}
+    excluded = [json.loads(line) for line in (out / "quarantine.jsonl").read_text().splitlines()]
+    assert excluded[0]["source"] == heldout
+    assert excluded[1]["source"] == duplicate
+    assert excluded[0]["issues"][0]["reason"] == "conflicting_entity_types"
+    assert excluded[1]["issues"][0]["reason"] == "duplicate_typed_span_cluster"
+    assert manifest["dropped_documents"][0]["title"] == "heldout"
+    rows, _ = load_split(out, "train")
+    assert [row["title"] for row in rows] == ["clean"]
+    assert load_split(out, "validation")[0] == []
+    (out / "quarantine.jsonl").write_text("")
+    with pytest.raises(ValueError, match="quarantine differs"):
+        load_split(out, "train")
+
+
+def test_legacy_normalized_data_is_rejected(tmp_path):
+    (tmp_path / "manifest.json").write_text(json.dumps({"schema": "redocred-extraction-v1"}))
+    with pytest.raises(ValueError, match="regenerate"):
+        load_split(tmp_path, "train")
 
 
 def test_invalid_predictions_are_not_repaired_with_gold():

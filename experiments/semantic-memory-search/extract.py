@@ -229,7 +229,7 @@ def evaluate(args):
         if (cp.get("format"), cp.get("model"), cp.get("revision"), cp.get("prompt_version")) != (
                 "extraction-lora-v1", MODEL, REVISION, PROMPT_VERSION):
             raise ValueError("not a compatible extraction checkpoint; legacy vector checkpoints are unsupported")
-        for field in ("relations", "entity_types"):
+        for field in ("schema", "relations", "entity_types"):
             if cp["metadata"]["manifest"][field] != manifest[field]:
                 raise ValueError("checkpoint and evaluation schemas differ")
         adapters = install_adapters(model, cp["rank"], cp["alpha"])

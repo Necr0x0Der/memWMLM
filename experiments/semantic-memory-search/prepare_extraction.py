@@ -10,6 +10,7 @@ from extraction_schema import validate, PROMPT_VERSION
 REDOCRED_REVISION = "ccfb54f5ddf5836027c87badda10f6dfc56efaac"
 RELATION_REVISION = "3eec8f2c6b12232e05d610b1e2758a34c566616e"
 SOURCE_FILES = {"train": "train_revised.json", "validation": "dev_revised.json", "test": "test_revised.json"}
+DATA_SCHEMA = "redocred-extraction-v2"
 
 
 def sha(path):
@@ -20,24 +21,40 @@ def write_json(path, value):
     Path(path).write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
+def annotation_issues(raw):
+    """Detect known ambiguous labels without guessing replacement annotations."""
+    issues, clusters = [], {}
+    for entity_id, mentions in enumerate(raw["vertexSet"]):
+        types = Counter(m["type"] for m in mentions)
+        if len(types) > 1:
+            issues.append({"reason": "conflicting_entity_types", "original_entity": entity_id,
+                           "type_counts": dict(types)})
+        key = tuple(sorted({(m["type"], m["sent_id"], *m["pos"]) for m in mentions}))
+        if key and key in clusters:
+            issues.append({"reason": "duplicate_typed_span_cluster", "original_entity": entity_id,
+                           "duplicate_of": clusters[key]})
+        clusters[key] = entity_id
+    return issues
+
+
+def document_id(raw):
+    return "redocred-" + hashlib.sha256(json.dumps(raw["sents"], ensure_ascii=False).encode()).hexdigest()
+
+
 def convert_document(raw, relations, entity_types):
+    issues = annotation_issues(raw)
+    if issues:
+        raise ValueError(f"ambiguous annotations in {raw['title']}: {issues}")
     sentences = raw["sents"]
     if not sentences or any(not isinstance(s, list) or not s or
                             any(not isinstance(t, str) or not t for t in s) for s in sentences):
         raise ValueError("invalid source sentences")
     text = "\n".join(" ".join(s) for s in sentences)
-    fingerprint = hashlib.sha256(json.dumps(sentences, ensure_ascii=False).encode()).hexdigest()
-    groups, normalizations = [], []
+    groups = []
     for old_id, mentions in enumerate(raw["vertexSet"]):
         if not mentions:
             raise ValueError("empty entity cluster")
-        types = Counter(m["type"] for m in mentions)
-        # Re-DocRED sometimes gives one coreference cluster conflicting types.
-        # Keep every document, choose majority type deterministically, and audit.
-        chosen_type = sorted(types, key=lambda t: (-types[t], t))[0]
-        if len(types) != 1:
-            normalizations.append({"original_entity": old_id, "type_counts": dict(types),
-                                   "chosen_type": chosen_type})
+        chosen_type = mentions[0]["type"]
         spans = []
         for m in mentions:
             sid, (start, end) = m["sent_id"], m["pos"]
@@ -50,15 +67,9 @@ def convert_document(raw, relations, entity_types):
         groups.append((spans[0][:3], old_id, chosen_type,
                        [dict(zip(("sentence", "start", "end"), s)) for s in unique]))
     groups.sort()
-    entities, mapping, cluster_ids = [], {}, {}
+    entities, mapping = [], {}
     for _, old_id, etype, mentions in groups:
-        key = (etype, tuple((m["sentence"], m["start"], m["end"]) for m in mentions))
-        if key in cluster_ids:
-            mapping[old_id] = cluster_ids[key]
-            normalizations.append({"original_entity": old_id, "duplicate_cluster_merged_into": cluster_ids[key]})
-            continue
         eid = f"e{len(entities)}"
-        cluster_ids[key] = eid
         mapping[old_id] = eid
         entities.append({"id": eid, "type": etype, "mentions": mentions})
     triples = set()
@@ -69,9 +80,8 @@ def convert_document(raw, relations, entity_types):
     target = {"entities": entities, "facts": [dict(zip(("subject", "relation", "object"), triple))
                                                 for triple in sorted(triples)]}
     validate(target, text, relations, entity_types, sentences)
-    return {"id": "redocred-" + fingerprint, "title": raw["title"],
-            "text": text, "sentences": sentences, "target": target,
-            "annotation_normalizations": normalizations}
+    return {"id": document_id(raw), "title": raw["title"],
+            "text": text, "sentences": sentences, "target": target}
 
 
 def prepare(source, output):
@@ -79,29 +89,41 @@ def prepare(source, output):
     relations = json.loads((source / "rel_info.json").read_text())
     raw = {split: json.loads((source / filename).read_text()) for split, filename in SOURCE_FILES.items()}
     types = sorted({m["type"] for d in raw["train"] for entity in d["vertexSet"] for m in entity})
-    rows = {split: [convert_document(d, relations, types) for d in docs] for split, docs in raw.items()}
-    seen, seen_titles, dropped = set(), set(), []
+    rows = {split: [] for split in raw}
+    seen, seen_titles, dropped, quarantined = set(), set(), [], []
     # Protect held-out documents; remove overlapping training articles rather
     # than letting the same source article appear on both sides of evaluation.
     for split in ("test", "validation", "train"):
-        retained = []
-        for doc in rows[split]:
-            if doc["id"] in seen or doc["title"].casefold() in seen_titles:
-                dropped.append({"split": split, "id": doc["id"], "title": doc["title"],
-                                "reason": "duplicate content or casefolded title; priority test > validation > train"})
-                continue
-            seen.add(doc["id"])
+        for source_index, doc in enumerate(raw[split]):
+            did = document_id(doc)
+            overlap = did in seen or doc["title"].casefold() in seen_titles
+            # Reserve even excluded held-out articles: quarantine must not
+            # allow their training copies to leak back into the dataset.
+            seen.add(did)
             seen_titles.add(doc["title"].casefold())
-            retained.append(doc)
-        rows[split] = retained
+            issues = annotation_issues(doc)
+            if issues:
+                quarantined.append({"split": split, "source_index": source_index,
+                                    "id": did, "title": doc["title"], "issues": issues, "source": doc})
+            if overlap:
+                dropped.append({"split": split, "id": did, "title": doc["title"],
+                                "reason": "duplicate content or casefolded title; priority test > validation > train"})
+            if not overlap and not issues:
+                rows[split].append(convert_document(doc, relations, types))
     output.mkdir(parents=True, exist_ok=False)
-    manifest = {"schema": "redocred-extraction-v1", "prompt_version": PROMPT_VERSION,
+    quarantine_path = output / "quarantine.jsonl"
+    quarantine_path.write_text("".join(json.dumps(d, ensure_ascii=False) + "\n" for d in quarantined))
+    manifest = {"schema": DATA_SCHEMA, "prompt_version": PROMPT_VERSION,
                 "dataset_revision": REDOCRED_REVISION, "relation_dictionary_revision": RELATION_REVISION,
                 "relation_dictionary_source": "https://github.com/ridiculouz/TaG/blob/" + RELATION_REVISION + "/data/docred/rel_info.json",
                 "source_sha256": {name: sha(source / name) for name in [*SOURCE_FILES.values(), "rel_info.json"]},
                 "relations": relations, "entity_types": types, "files": {},
                 "episode_text": "Source tokenized sentences joined with spaces and newlines; original tokens retained.",
-                "type_policy": "Majority mention type per cluster; alphabetical tie break; exact typed-span duplicate clusters merged; every normalization recorded.",
+                "type_policy": "Exclude entire documents with conflicting cluster types or duplicate typed-span clusters; no type voting or cluster merging.",
+                "quarantine": {"file": quarantine_path.name, "sha256": sha(quarantine_path),
+                               "documents": {s: sum(d['split'] == s for d in quarantined) for s in raw},
+                               "issues": {s: dict(Counter(i['reason'] for d in quarantined if d['split'] == s
+                                                         for i in d['issues'])) for s in raw}},
                 "input_policy": "Text and fixed schema only; no title, gold entities, labels, QA or evidence indices.",
                 "split_policy": "Source splits with overlap removal; priority test > validation > train.",
                 "dropped_documents": dropped}
@@ -112,8 +134,7 @@ def prepare(source, output):
                 stream.write(json.dumps(doc, ensure_ascii=False) + "\n")
         manifest["files"][split] = {"sha256": sha(path), "documents": len(docs),
                                     "entities": sum(len(d["target"]["entities"]) for d in docs),
-                                    "facts": sum(len(d["target"]["facts"]) for d in docs),
-                                    "annotation_normalizations": sum(len(d["annotation_normalizations"]) for d in docs)}
+                                    "facts": sum(len(d["target"]["facts"]) for d in docs)}
     write_json(output / "manifest.json", manifest)
     return manifest
 
@@ -121,8 +142,10 @@ def prepare(source, output):
 def load_split(data, split):
     data = Path(data)
     manifest = json.loads((data / "manifest.json").read_text())
-    if manifest["schema"] != "redocred-extraction-v1" or manifest["prompt_version"] != PROMPT_VERSION:
-        raise ValueError("incompatible extraction dataset")
+    if manifest["schema"] != DATA_SCHEMA or manifest["prompt_version"] != PROMPT_VERSION:
+        raise ValueError("incompatible extraction dataset; regenerate with the current converter into data-v2")
+    if sha(data / manifest["quarantine"]["file"]) != manifest["quarantine"]["sha256"]:
+        raise ValueError("quarantine differs from manifest")
     path = data / f"{split}.jsonl"
     if sha(path) != manifest["files"][split]["sha256"]:
         raise ValueError(f"{split} differs from manifest")

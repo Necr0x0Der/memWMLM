@@ -383,3 +383,33 @@ Issue: https://github.com/Necr0x0Der/memWMLM/issues/24 (follow-up of #22: a reco
 - More training saturated: the sidecar after 56k steps, the record after about 42k; lr decay, regularisation and seeds not tried.
 
 **Decision (forward):** close #24: a record can carry content when trained for it. Report both follow and original-passage EM for any memory; follow alone is not a measure of reading. Not established: why the record is weak on original passages (a likely reason, untested: the writer does not see the question and nothing marks the fact to be asked, while a swap marks itself); whether a record keeps a passage or one salient span (needs a swap of a fact that is not asked; the dataset has one question per passage); where the remaining gap to text + LoRA comes from. The sidecar is a reference, not a design (#18: per-token memory is the wrong unit).
+
+## 2026-12-20 — Replace the extraction/database detour with a recurrent vector-memory pilot
+
+The user clarified that issue #33's target is internal runtime memory with a
+trainable source-to-state-to-reader path, not a JSON extractor followed by a
+SQLite fact store or RAG. The extraction-only code and previous retrieval pilot
+were removed from `experiments/semantic-memory-search/`; old checkpoints and
+local run artifacts were preserved. Extraction scores are not memory results.
+
+The replacement pilot jointly trains a recurrent writer/update, a question-free
+fact decoder and question-conditioned readers injected inside frozen Qwen. New
+messages enter a persistent fixed-size latent bank; questions, gold entities,
+addresses and fact labels never enter the writer. Answer and reconstruction
+losses propagate through the bank and earlier writes. An independent episode
+record/FIFO variant provides a matched persistent-state-byte control.
+
+Generated bounded worlds supply explicit updates, repeated facts, current-state
+labels, group/multi-company/compositional questions, unchanged-fact probes and
+counterfactual streams. The episodic archive stores raw messages/tokens and is
+not read by memory-only answers. This implements an experimental computation
+path, not established semantic organization, selective update quality, learned
+source-pointer allocation, compression or natural-language generalization.
+Short worlds, a four-relation ontology and shared templates limit the claim.
+
+Local verification is restricted to data/tokenizer checks and tiny random-model
+gradient/software tests. No GPU training or model-quality result is claimed.
+The English runbook starts with a two-step smoke and a 100-step pilot, then small
+validation with null/shuffled/full-context/no-source and counterfactual controls.
+Scaling is conditional on inspecting those results; no full benchmark generation
+or long training run is automatically scheduled.

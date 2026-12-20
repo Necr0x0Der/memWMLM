@@ -214,8 +214,8 @@ weights, not runtime memory. Optimizer/RNG resume is not implemented.
 Set `--questions-per-state 0` only when intentionally evaluating all question
 types. Sample selection is deterministic and shared across controls. A `--limit`
 less than two is rejected because shuffled-memory controls need another world.
-Do not tune on test. Choose limits/settings using validation, then explicitly
-repeat with `--split test` and a new output directory.
+Do not tune on test. Choose settings using validation, then use the explicit
+held-out test command in section 8.
 
 Outputs:
 
@@ -261,6 +261,47 @@ prefix metadata are additional storage. The semantic bank is not guaranteed to
 be smaller than source text: this setup cannot establish compression. It also does not
 establish learned source-pointer allocation, unrestricted identity resolution,
 uncertain updates or natural-language generalization.
+
+## 8. Held-out test after validation
+
+Freeze the checkpoint, generation settings and evaluation budget before opening
+test results. This command uses the selected `train/best.pt` without further
+training. GPU selection follows the exported `CUDA_VISIBLE_DEVICES` from section 1.
+
+```bash
+.venv/bin/python -u experiments/semantic-memory-search/run.py evaluate \
+  --data "$MEMORY_DATA" --checkpoint "$MEMORY_RUN/train/best.pt" \
+  --output "$MEMORY_RUN/test" --device cuda --split test --limit 4 \
+  --questions-per-state 2 --decode-facts \
+  --conditions memory,null,shuffled,full_context,no_source \
+  --max-length 4096 --max-new-tokens 256 --fact-max-new-tokens 1024 \
+  2>&1 | tee "$MEMORY_RUN/test.log"
+```
+
+This is a **small test evaluation**, not the full test benchmark. The first four
+worlds contain one of each profile: `standard`, `new_order`, `long_history`,
+`new_wording`. One world per profile cannot support a reliable generalization
+claim. With the current generator this command makes 340 generations, including
+all controls, probes, fact decoding and counterfactual reads; inspect the logged
+progress rather than estimating runtime from the world count alone.
+
+For the full held-out evaluation, decide that budget in advance and change
+`--limit 4` to `--limit 500`, `--questions-per-state 2` to
+`--questions-per-state 0`, and use `--output "$MEMORY_RUN/test-full"` with
+`tee "$MEMORY_RUN/test-full.log"`. That evaluates all 125 worlds per profile and
+all question types: **107,500 generations** with the five conditions and fact
+decoding. This is a separate, potentially long evaluation, never automatically
+started by training. Do not select settings based on the small test scores.
+
+Check `test/completed.json` and `test/summary.json` (or `test-full/` for the full
+run). The summary contains per-profile keys such as
+`memory/profile=long_history/group_employers`, as well as per-type and per-stage
+scores. Preserve `predictions.jsonl`, `memory.pt` and `episodes.jsonl` for errors
+and provenance. Partial summaries without `completed.json` are incomplete runs.
+
+If the independent-record control was trained, run the same test command with
+`--checkpoint "$MEMORY_RUN/independent-train/best.pt"`, a distinct output/log
+name such as `independent-test`, and exactly the same world/question budget.
 
 Report results by test profile as well as by question type. The test set is for
 final evaluation after validation-based choices; do not choose hyperparameters

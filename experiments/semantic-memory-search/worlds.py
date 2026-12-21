@@ -1,7 +1,7 @@
-"""Bounded-world streams with audited state, history and multi-entity QA labels.
+"""Stage-A bounded worlds: current facts, oracle write addresses and multi-entity QA.
 
 Synthetic supervision, not a natural-language benchmark. The writer receives
-only episode ID/text; query specifications and state labels are audit metadata.
+text and oracle subject/relation addresses; values and query plans are never writer inputs.
 """
 import argparse
 from collections import Counter
@@ -13,8 +13,9 @@ from pathlib import Path
 import random
 import tempfile
 
-SCHEMA = 'recurrent-worlds-2'
-RELATIONS = ['works_for', 'lives_in', 'headquarters', 'director']
+SCHEMA = 'addressed-worlds-a-1'
+CORE_RELATIONS = ['works_for', 'lives_in', 'headquarters', 'director']
+RELATIONS = CORE_RELATIONS + ['supervisor', 'job_title', 'favorite_food', 'primary_language', 'access_code', 'founded_year']
 PEOPLE = {
     'train': 'Anna Boris Clara David Emma Farid Grace Hugo Alice Ben Chloe Daniel Eva Felix George Henry Ada Bruno Carmen Diego Elena Frank Greta Hector'.split(),
     'validation': 'Iris Jonas Kira Leon Maya Noah Olga Pavel Irene James Kelly Louis Maria Nathan Oscar Peter Ingrid Jacob Karen Liam Monica Neil Owen Philip'.split(),
@@ -72,6 +73,39 @@ QUESTION_TEMPLATES = {
 CURRENT_QUESTIONS = {'works_for': 'Who currently employs {s}?', 'lives_in': 'Where does {s} currently live?',
                      'headquarters': 'Where are the current headquarters of {s}?', 'director': 'Who currently directs {s}?'}
 
+# Additional single-valued properties. Multiple-valued relations require a different write contract.
+EXTRA = {
+    'supervisor': ('person', 'people', ['{s} now reports to {v}.', 'The supervisor of {s} is {v}.',
+                                     '{v} currently supervises {s}.']),
+    'job_title': ('person', 'jobs', ['{s} now has the job title {v}.', 'The job title of {s} is {v}.',
+                                   '{s} currently holds the position of {v}.']),
+    'favorite_food': ('person', 'foods', ['The favorite food of {s} is {v}.', '{s} likes {v} best as food.',
+                                       '{s} names {v} as their favorite food.']),
+    'primary_language': ('person', 'languages', ['The primary language of {s} is {v}.', '{s} primarily speaks {v}.',
+                                              '{s} uses {v} as their main language.']),
+    'access_code': ('person', 'codes', ['The access code of {s} is {v}.', '{s} now uses access code {v}.',
+                                     '{v} is the current access code assigned to {s}.']),
+    'founded_year': ('company', 'years', ['{s} was founded in {v}.', 'The founding year of {s} is {v}.',
+                                       'The founding date of {s} falls in the year {v}.']),
+}
+CLAUSES.update({r: spec[2] for r, spec in EXTRA.items()})
+CURRENT_QUESTIONS.update({r: f'What is the {r.replace("_", " ")} of {{s}}?' for r in EXTRA})
+
+
+def value_pools(split, people):
+    offset = {'train': 0, 'validation': 1, 'test': 2}[split]
+    return {
+        'people': people,
+        'jobs': ['engineer designer teacher nurse baker analyst', 'pilot lawyer writer plumber painter farmer',
+                 'chemist artist driver surgeon editor architect'][offset].split(),
+        'foods': ['rice soup pasta bread apples beans', 'noodles cheese pears potatoes corn yogurt',
+                  'lentils tofu oranges oats fish bananas'][offset].split(),
+        'languages': ['English French German Spanish Italian Polish', 'Japanese Korean Hindi Arabic Turkish Greek',
+                      'Finnish Swedish Dutch Czech Danish Hebrew'][offset].split(),
+        'codes': [f'{chr(65+offset)}-{1000+offset*100+i}' for i in range(24)],
+        'years': [str(1800+offset*60+i) for i in range(24)],
+    }
+
 
 def compact(x):
     return json.dumps(x, ensure_ascii=False, separators=(',', ':'))
@@ -86,26 +120,29 @@ def dump(path, value):
 
 
 def clauses(subject, relation, value, variant):
-    return CLAUSES[relation][variant].format(s=subject, v=value)
+    templates = CLAUSES[relation]
+    if relation in EXTRA:
+        variant = 2 if variant == 4 else variant % 2
+    return templates[variant].format(s=subject, v=value)
 
 
 def facts(state):
     return [[s, r, value, episode] for (s, r), (value, episode) in sorted(state.items())]
 
 
-def answer_query(state, previous, query):
+def answer_query(state, query):
     """Symbolic label oracle. Never called by the neural writer or reader."""
     kind = query['kind']
     people, companies = query.get('people', []), query.get('companies', [])
     value = lambda s, r: state[s, r][0]
     keys = []
-    if kind in ('current', 'previous'):
-        key = (query['subject'], query['relation'])
-        table = previous if kind == 'previous' else state
-        v, episode = table[key]
-        # The current establishment also identifies which change 'previous' refers to.
-        support = {episode, state[key][1]} if kind == 'previous' else {episode}
-        return v, sorted(support)
+    if kind == 'inverse':
+        relation, target = query['relation'], query['value']
+        keys = sorted(k for k in state if k[1] == relation)
+        return sorted(s for s, r in keys if value(s, r) == target), sorted({state[k][1] for k in keys})
+    if kind == 'current':
+        v, episode = state[query['subject'], query['relation']]
+        return v, [episode]
     if kind in ('group_employers', 'count', 'group_intersection', 'same_employer', 'coworker_pairs'):
         keys += [(p, 'works_for') for p in people]
         chosen = [p for p in people if value(p, 'works_for') in companies]
@@ -137,12 +174,12 @@ def answer_query(state, previous, query):
     return answer, sorted({state[k][1] for k in keys})
 
 
-def question(state, previous, query, text, kind=None):
-    answer, support = answer_query(state, previous, query)
+def question(state, query, text, kind=None):
+    answer, support = answer_query(state, query)
     return dict(kind=kind or query['kind'], question=text, answer=answer, support=support, query=query)
 
 
-def questions(state, previous, people, companies, cities, rng, wording=False):
+def questions(state, people, companies, cities, rng, inverse_values, wording=False):
     out = []
     # Each type gets its own group/filter rather than reusing one easy subset.
     for kind in QUESTION_TEMPLATES:
@@ -165,15 +202,19 @@ def questions(state, previous, people, companies, cities, rng, wording=False):
         query = {'kind': kind, 'people': group, 'companies': firms, 'city': city}
         variant = 2 if wording else rng.randrange(2)
         text = QUESTION_TEMPLATES[kind][variant].format(people=', '.join(group), companies=', '.join(firms), city=city)
-        out.append(question(state, previous, query, text))
-    if previous:
-        s, r = rng.choice(sorted(previous))
-        text = {'works_for': f'Who employed {s} immediately before the most recent employer change?',
-                'lives_in': f'Where did {s} live immediately before their most recent home-city change?',
-                'headquarters': f'Where were the headquarters of {s} immediately before their most recent move?',
-                'director': f'Who directed {s} immediately before the most recent director change?'}[r]
-        out.append(question(state, previous, {'kind': 'previous', 'subject': s, 'relation': r}, text,
-                            'previous_'+r))
+        out.append(question(state, query, text))
+    # Direct and inverse supervision for every relation, across all stored subjects.
+    for relation in RELATIONS:
+        keys = sorted(k for k in state if k[1] == relation)
+        if not keys:
+            continue
+        subject, _ = rng.choice(keys)
+        out.append(question(state, {'kind': 'current', 'subject': subject, 'relation': relation},
+                            CURRENT_QUESTIONS[relation].format(s=subject), 'direct_'+relation))
+        target = state[rng.choice(keys)][0] if rng.random() < .75 else rng.choice(inverse_values[relation])
+        text = f'Which entities in memory have {relation.replace("_", " ")} equal to {target}?'
+        out.append(question(state, {'kind': 'inverse', 'relation': relation, 'value': target},
+                            text, 'inverse_'+relation))
     return out
 
 
@@ -193,7 +234,11 @@ def make_world(split, index, seed):
     active_companies = companies[:-1] if len(companies) > 3 and rng.random() < .5 else companies[:]
     # Keep at least three employers available for counterfactual alternatives.
     world = {'id': f'{split}-{index:05d}', 'profile': profile, 'episodes': [], 'checks': []}
-    state, previous = {}, {}
+    state = {}
+    pools = value_pools(split, people)
+    inverse_values = {r: pools[pool] for r, (_, pool, _) in EXTRA.items()}
+    inverse_values.update(works_for=COMPANIES[split], lives_in=CITIES[split],
+                          headquarters=CITIES[split], director=PEOPLE[split], supervisor=PEOPLE[split])
     def commit(operations, kind):
         if len({(s, r) for s, r, _ in operations}) != len(operations):
             raise ValueError('conflicting operations inside one message')
@@ -204,8 +249,6 @@ def make_world(split, index, seed):
                                   'operations': [list(op) for op in operations]})
         for s, r, v in operations:
             if (s, r) not in state or state[s, r][0] != v:
-                if (s, r) in state:
-                    previous[s, r] = state[s, r]
                 state[s, r] = (v, eid)
         return eid
     def initialize(new_people, new_companies, kind):
@@ -216,6 +259,10 @@ def make_world(split, index, seed):
             ops = [(p, r, rng.choice(active_companies) if r == 'works_for' else v) for p, r, v in ops]
         ops += [(c, 'headquarters', rng.choice(cities)) for c in new_companies]
         ops += [(c, 'director', rng.choice(active_people if kind == 'initial' else people)) for c in new_companies]
+        for relation, (subject_type, pool, _) in EXTRA.items():
+            subjects = new_people if subject_type == 'person' else new_companies
+            candidates = active_people if relation == 'supervisor' and kind == 'initial' else pools[pool]
+            ops.extend((s, relation, rng.choice(candidates)) for s in subjects)
         rng.shuffle(ops)
         while ops:
             n = rng.randint(1, min(4, len(ops)))
@@ -223,7 +270,7 @@ def make_world(split, index, seed):
             ops = ops[n:]
     def check(label, probes=None):
         world['checks'].append({'after': len(world['episodes']), 'label': label, 'facts': facts(state),
-            'questions': questions(state, previous, active_people, active_companies, cities, rng, profile == 'new_wording'),
+            'questions': questions(state, active_people, active_companies, cities, rng, inverse_values, profile == 'new_wording'),
             'probes': probes or []})
     initialize(active_people, active_companies, 'initial')
     check('initial')
@@ -240,14 +287,14 @@ def make_world(split, index, seed):
     new = rng.choice([c for c in companies if c != old])
     update_episode = commit([(person, 'works_for', new)], 'update')
     def probes(before=False):
-        return [question(state, previous, {'kind': 'current', 'subject': person, 'relation': r},
+        return [question(state, {'kind': 'current', 'subject': person, 'relation': r},
                          CURRENT_QUESTIONS[r].format(s=person),
                          'untouched' if r == 'lives_in' else ('update_target_before' if before else 'changed'))
                 for r in ['works_for', 'lives_in']]
     check('updated', probes())
     for earlier in world['checks'][:2]:
         earlier_state = {(s, r): (v, e) for s, r, v, e in earlier['facts']}
-        earlier['probes'] = [question(earlier_state, {}, {'kind': 'current', 'subject': person, 'relation': r},
+        earlier['probes'] = [question(earlier_state, {'kind': 'current', 'subject': person, 'relation': r},
                             CURRENT_QUESTIONS[r].format(s=person), 'untouched' if r == 'lives_in' else 'update_target_before')
                             for r in ['works_for', 'lives_in']]
     fork = copy.deepcopy(world['episodes'])
@@ -259,11 +306,11 @@ def make_world(split, index, seed):
     # Explicitly hold out two four-update relation orders, even across boundaries.
     sequence = ['works_for']
     candidates = sorted(HELD_OUT_ORDERS) if profile == 'new_order' else [
-        p for p in permutations(RELATIONS) if not update_orders(sequence+list(p)) & HELD_OUT_ORDERS]
+        p for p in permutations(CORE_RELATIONS) if not update_orders(sequence+list(p)) & HELD_OUT_ORDERS]
     sequence.extend(rng.choice(candidates))
     target_updates = rng.randint(25, 40) if long else rng.randint(6, 16)
     while len(sequence) < target_updates:
-        allowed = [r for r in RELATIONS if profile == 'new_order' or
+        allowed = [r for r in CORE_RELATIONS if profile == 'new_order' or
                    not update_orders(sequence+[r]) & HELD_OUT_ORDERS]
         sequence.append(rng.choice(allowed))
     for relation in sequence[1:]:
@@ -281,28 +328,31 @@ def make_world(split, index, seed):
         while len(world['episodes']) < target_length:
             keys = rng.sample(sorted(state), rng.randint(1, 3))
             commit([(s, r, state[s, r][0]) for s, r in keys], 'repeat')
+    for relation, (subject_type, pool, _) in EXTRA.items():
+        subjects = people if subject_type == 'person' else companies
+        subject = rng.choice(subjects)
+        value = rng.choice([v for v in pools[pool] if v != state[subject, relation][0]])
+        commit([(subject, relation, value)], 'update')
     check('final', probes())
     world['update_relations'] = sequence
     return world
 
 
 def verify_world(world):
-    state, previous, snapshots = {}, {}, {}
+    state, snapshots = {}, {}
     for i, episode in enumerate(world['episodes'], 1):
         if episode['id'] != f'e{i-1}':
             raise ValueError('episode order mismatch')
         for s, r, v in episode['operations']:
             if (s, r) not in state or state[s, r][0] != v:
-                if (s, r) in state:
-                    previous[s, r] = state[s, r]
                 state[s, r] = (v, episode['id'])
-        snapshots[i] = (state.copy(), previous.copy())
+        snapshots[i] = state.copy()
     for check in world['checks']:
-        current, history = snapshots[check['after']]
+        current = snapshots[check['after']]
         if check['facts'] != facts(current):
             raise ValueError('state labels disagree with replay')
         for q in check['questions'] + check['probes']:
-            answer, support = answer_query(current, history, q['query'])
+            answer, support = answer_query(current, q['query'])
             if compact(answer) != compact(q['answer']) or support != q['support']:
                 raise ValueError('question labels disagree with replay')
     if world['checks'][0]['facts'] != world['checks'][1]['facts']:
@@ -330,6 +380,7 @@ def prepare(output, train=10000, validation=500, test=500, seed=42, replace=Fals
             raise ValueError('refusing replacement: directory is not exactly a generated dataset')
     output.parent.mkdir(parents=True, exist_ok=True)
     manifest = {'schema': SCHEMA, 'seed': seed, 'files': {}, 'generator_sha256': digest(__file__),
+        'relations': RELATIONS,
         'held_out_orders': [list(p) for p in sorted(HELD_OUT_ORDERS)], 'test_profiles': list(PROFILES),
         'limitations': 'Synthetic closed ontology; explicit single-valued updates; shared templates except new_wording; no natural-data quality claim.'}
     with tempfile.TemporaryDirectory(prefix='.worlds-', dir=output.parent) as temp:

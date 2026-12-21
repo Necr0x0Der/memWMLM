@@ -1,302 +1,275 @@
-"""CPU correctness/gradient tests only; no optimizer step or model-quality claim."""
+"""CPU software/gradient checks; these do not demonstrate learned memory quality."""
 import copy
 import json
-import re
+from pathlib import Path
+import random
 
 import pytest
 import torch
 from transformers import Qwen3Config, Qwen3ForCausalLM
 
-from memory_model import Config, System, source_ids
-from run import answer_equal, fact_counts, selected_questions, summarize, training_schedule
-from worlds import make_world, verify_world, prepare, load, HELD_OUT_ORDERS, update_orders, QUESTION_TEMPLATES
+from memory_model import AddressBook, Config, Memory, System, source_ids
+from run import answer_equal, curriculum, objective, selected_questions, unroll
+from worlds import RELATIONS, EXTRA, CLAUSES, make_world, verify_world, prepare, load, answer_query, clauses
 
 
-def tiny(organization='recurrent'):
+class Tokenizer:
+    eos_token_id = 2
+
+    def __call__(self, text, **kwargs):
+        return {'input_ids': [3+ord(c) % 60 for c in text]}
+
+    def apply_chat_template(self, messages, **kwargs):
+        return [1]+self(messages[0]['content'])['input_ids']+[3]
+
+
+def tiny():
     torch.manual_seed(7)
-    qwen = Qwen3ForCausalLM(Qwen3Config(vocab_size=64, hidden_size=32, intermediate_size=48,
+    base = Qwen3ForCausalLM(Qwen3Config(vocab_size=64, hidden_size=32, intermediate_size=48,
         num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=8,
         bos_token_id=1, eos_token_id=2, pad_token_id=0))
-    return System(qwen, Config(slots=6, width=16, heads=2, layers=(0, 1), organization=organization))
+    return System(base, Config(heads=4, layers=(0, 1)))
 
 
-def test_data_repeat_update_counterfactual_and_split_integrity(tmp_path):
-    manifest = prepare(tmp_path/'data', train=8, validation=4, test=4)
+def test_selective_replace_and_snapshot_gradients():
+    model = tiny()
+    try:
+        initial = model.initial()
+        first = model.write(initial, [5, 6, 7], [((0, 0), [8, 9]), ((1, 0), [10, 11])])
+        first.values.retain_grad()
+        updated = model.write(first, [12, 13, 14], [((0, 0), [8, 9])])
+        assert len(updated.keys) == 2
+        assert first.keys == updated.keys
+        assert torch.equal(first.values[:, 1], updated.values[:, 1])
+        assert not torch.equal(first.values[:, 0], updated.values[:, 0])
+        assert torch.equal(first.addresses, updated.addresses)
+        assert initial.values.shape == (1, 0, 32)
+        assert updated.values.shape == (1, 2, 32)
+        loss = model.loss(first, [1, 7], [12, 2]) + model.loss(updated, [1, 8], [13, 2])
+        loss.backward()
+        assert first.values.grad is not None and first.values.grad.abs().sum() > 0
+        assert model.writer.attention.in_proj_weight.grad.abs().sum() > 0
+        assert model.readers['0'].key_content.weight.grad.abs().sum() > 0
+        assert model.readers['0'].value_address.weight.grad.abs().sum() > 0
+        assert all(p.grad is None for p in model.base.parameters())
+        assert model._active is None
+    finally:
+        model.close()
+
+
+def test_no_gold_value_or_question_enters_writer():
+    tok, book = Tokenizer(), AddressBook()
+    episode = {'text': 'Anna lives in Rome.', 'operations': [['Anna', 'lives_in', 'Rome']]}
+    specs = book.specifications(tok, episode)
+    corrupted = {**episode, 'operations': [['Anna', 'lives_in', 'WRONG']], 'answer': 'WRONG', 'question': 'secret'}
+    assert source_ids(tok, episode) == source_ids(tok, corrupted)
+    assert specs == book.specifications(tok, corrupted)
+    model = tiny()
+    try:
+        a = model.write(model.initial(), source_ids(tok, episode), specs)
+        b = model.write(model.initial(), source_ids(tok, corrupted), book.specifications(tok, corrupted))
+        torch.testing.assert_close(a.values, b.values, rtol=0, atol=0)
+        # Runtime contents have no value strings or source text.
+        assert set(vars(a)) == {'keys', 'addresses', 'values'}
+        assert all(isinstance(i, int) for key in a.keys for i in key)
+    finally:
+        model.close()
+
+
+def test_reader_content_sensitive_and_order_invariant():
+    model = tiny()
+    try:
+        memory = model.write(model.initial(), [4, 8, 12], [((0, 0), [5]), ((1, 0), [6]), ((2, 1), [7])])
+        h = torch.randn(1, 3, 32)
+        reader = model.readers['0']
+        read = reader(h, memory)
+        perm = [2, 0, 1]
+        reordered = Memory(tuple(memory.keys[i] for i in perm), memory.addresses[:, perm], memory.values[:, perm])
+        torch.testing.assert_close(read, reader(h, reordered), rtol=1e-5, atol=1e-6)
+        modified = Memory(memory.keys, memory.addresses, memory.values+torch.randn_like(memory.values))
+        assert not torch.allclose(read, reader(h, modified))
+        assert torch.equal(reader(h, model.initial()), torch.zeros_like(h))
+        # Actual generation uses the same hooked reader, without write address inputs.
+        generated, ended = model.generate(memory, [1, 5], 2, 2)
+        assert 1 <= len(generated) <= 2 and isinstance(ended, bool)
+    finally:
+        model.close()
+
+
+def test_controls_preserve_addresses_and_relation_value_multisets():
+    a = torch.randn(1, 5, 8)
+    v = torch.arange(40.).reshape(1, 5, 8)
+    m = Memory(((0, 0), (1, 0), (2, 0), (0, 1), (1, 1)), a, v)
+    shuffled = m.control('shuffled', 17)
+    assert torch.equal(shuffled.addresses, a)
+    assert shuffled.keys == m.keys
+    for indices in ([0, 1, 2], [3, 4]):
+        assert sorted(shuffled.values[0, indices, 0].tolist()) == sorted(v[0, indices, 0].tolist())
+        assert all(not torch.equal(shuffled.values[:, i], v[:, i]) for i in indices)
+    assert torch.equal(m.control('null').values, torch.zeros_like(v))
+    with pytest.raises(ValueError):
+        m.control('bad')
+    with pytest.raises(ValueError):
+        m.replace([(0, 0), (0, 0)], a[:, :2], v[:, :2])
+
+
+def test_small_world_objective_backward_and_optimizer():
+    model, tok = tiny(), Tokenizer()
+    world = {'id': 'tiny', 'episodes': [
+        {'text': 'A lives in X.', 'operations': [['A', 'lives_in', 'X']]},
+        {'text': 'A lives in Y.', 'operations': [['A', 'lives_in', 'Y']]}],
+        'checks': [{'label': 'initial', 'after': 1, 'questions': [
+            {'kind': 'direct_lives_in', 'question': 'Where is A?', 'answer': 'X'}], 'probes': []}]}
+    # Direct stage does not need a counterfactual; minimal worlds still have the checkpoint field.
+    world['checks'] *= 3
+    try:
+        before = model.writer.output[1].weight.detach().clone()
+        optimizer = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=.001)
+        loss = objective(model, tok, world, 0, 1, 42, 'direct')
+        assert torch.isfinite(loss)
+        loss.backward()
+        optimizer.step()
+        assert not torch.equal(before, model.writer.output[1].weight)
+        weights = model.weights()
+        model.restore(weights)
+        with pytest.raises(ValueError):
+            model.restore({})
+    finally:
+        model.close()
+
+
+def parse_message(text, operations):
+    """Independently match clauses against known subject/value pairs and all templates."""
+    import re
+    result = []
+    for sentence in text.split('. '):
+        sentence = sentence.rstrip('.')+'.'
+        matches = []
+        for relation, templates in CLAUSES.items():
+            for template in templates:
+                pattern = re.escape(template).replace(r'\{s\}', r'(?P<s>\S+)').replace(r'\{v\}', r'(?P<v>\S+)')
+                match = re.fullmatch(pattern, sentence)
+                if match:
+                    matches.append([match['s'], relation, match['v']])
+        assert len(matches) == 1, (sentence, matches)
+        result.append(matches[0])
+    assert result == operations
+    return result
+
+
+def test_generator_replay_inverse_groups_updates_and_new_relations(tmp_path):
+    assert len(RELATIONS) == 10
+    for i in range(12):
+        world = make_world('test', i, 100+i)
+        verify_world(world)
+        current = {}
+        checks = {c['after']: c for c in world['checks']}
+        for n, episode in enumerate(world['episodes'], 1):
+            for s, r, value in parse_message(episode['text'], episode['operations']):
+                current[s, r] = value
+            if n not in checks:
+                continue
+            check = checks[n]
+            assert all(not q['kind'].startswith('previous') for q in check['questions'])
+            for q in check['questions']+check['probes']:
+                spec = q['query']
+                if spec['kind'] == 'current':
+                    assert q['answer'] == current[spec['subject'], spec['relation']]
+                elif spec['kind'] == 'inverse':
+                    expected = sorted(s for (s, r), v in current.items() if r == spec['relation'] and v == spec['value'])
+                    assert q['answer'] == expected
+                elif spec['kind'] == 'same_employer':
+                    assert q['answer'] == (len({current[p, 'works_for'] for p in spec['people']}) == 1)
+                elif spec['kind'] == 'coworker_pairs':
+                    expected = [[a, b] for a in spec['people'] for b in spec['people']
+                                if a < b and current[a, 'works_for'] == current[b, 'works_for']]
+                    assert q['answer'] == expected
+        assert {r for _, r in current} == set(RELATIONS)
+        check = world['checks'][2]
+        kinds = [q['kind'] for q in selected_questions(world, check, 3, 42)]
+        assert any(k.startswith('direct_') for k in kinds)
+        assert any(k.startswith('inverse_') for k in kinds)
+        assert any(k in ('changed', 'untouched') for k in kinds)
+    prepare(tmp_path/'data', train=3, validation=2, test=4)
     names = []
-    for split in manifest['files']:
+    for split in ('train', 'validation', 'test'):
         rows, _ = load(tmp_path/'data', split)
         names.append({f[0] for w in rows for c in w['checks'] for f in c['facts']})
-        for w in rows:
-            verify_world(w)
-            before, repeated, updated, final = w['checks']
-            assert before['facts'] == repeated['facts']
-            assert selected_questions(w, before, 2, 42) == selected_questions(w, repeated, 2, 42)
-            previous = {(s, r): (v, e) for s, r, v, e in repeated['facts']}
-            current = {(s, r): (v, e) for s, r, v, e in updated['facts']}
-            assert sum(previous[k] != current[k] for k in previous) == 1
-            assert w['counterfactual']['question'] == updated['probes'][0]['question']
-            assert w['counterfactual']['answer'] != updated['probes'][0]['answer']
-            assert w['counterfactual']['episodes'][:-1] == w['episodes'][:updated['after']-1]
-            assert all(len(q['support']) > 0 for c in w['checks'] for q in c['questions'])
     assert all(not names[i] & names[j] for i in range(3) for j in range(i+1, 3))
+    with pytest.raises(FileExistsError):
+        prepare(tmp_path/'data', train=3, validation=2, test=4)
     with (tmp_path/'data/train.jsonl').open('a') as f:
         f.write('\n')
     with pytest.raises(ValueError, match='hash'):
         load(tmp_path/'data', 'train')
 
 
-def parse_clause(text):
-    patterns = [
-        (r'(\w+) now works for (\w+)', 'works_for', False),
-        (r'(\w+) is now the employer of (\w+)', 'works_for', True),
-        (r'(\w+) now lives in (\w+)', 'lives_in', False),
-        (r'(\w+) currently resides in (\w+)', 'lives_in', False),
-        (r'(\w+) now has its headquarters in (\w+)', 'headquarters', False),
-        (r'The headquarters of (\w+) are now in (\w+)', 'headquarters', False),
-        (r'(\w+) now has (\w+) as its director', 'director', False),
-        (r'(\w+) is now the director of (\w+)', 'director', True),
-        (r'The current employer of (\w+) is (\w+)', 'works_for', False),
-        (r'(\w+) is currently employed by (\w+)', 'works_for', False),
-        (r'As of this report, (\w+) has a job at (\w+)', 'works_for', False),
-        (r'The current home city of (\w+) is (\w+)', 'lives_in', False),
-        (r'(\w+) has their home in (\w+)', 'lives_in', False),
-        (r'As of this report, (\w+) is a resident of (\w+)', 'lives_in', False),
-        (r'(\w+) currently has its main office in (\w+)', 'headquarters', False),
-        (r'The current headquarters city of (\w+) is (\w+)', 'headquarters', False),
-        (r'As of this report, (\w+) is headquartered in (\w+)', 'headquarters', False),
-        (r'The current director of (\w+) is (\w+)', 'director', False),
-        (r'(\w+) is currently directed by (\w+)', 'director', False),
-        (r'As of this report, (\w+) holds the director position at (\w+)', 'director', True),
-    ]
-    for pattern, relation, reverse in patterns:
-        m = re.fullmatch(pattern, text.strip())
-        if m:
-            a, b = m.groups()
-            return [b, relation, a] if reverse else [a, relation, b]
-    raise AssertionError(text)
-
-
-def test_rendered_messages_and_group_answers_match_oracle():
-    # Replay actual rendered text, not annotation operations, with a separate
-    # parser. Independently calculate all answer types from this replay.
-    for seed in range(60):
-        world = make_world('test' if seed % 2 else 'train', seed // 2, seed)
-        state, history = {}, {}
-        checkpoints = {c['after']: c for c in world['checks']}
-        for i, episode in enumerate(world['episodes'], 1):
-            ops = [parse_clause(c) for c in episode['text'].split('.') if c.strip()]
-            assert ops == episode['operations']
-            for s, r, v in ops:
-                if (s, r) in state and state[s, r] != v:
-                    history[s, r] = state[s, r]
-                state[s, r] = v
-            if i not in checkpoints:
-                continue
-            for q in checkpoints[i]['questions'] + checkpoints[i]['probes']:
-                spec = q['query']
-                kind = spec['kind']
-                people, firms = spec.get('people', []), spec.get('companies', [])
-                if kind in QUESTION_TEMPLATES:
-                    variants = QUESTION_TEMPLATES[kind]
-                    rendered = [v.format(people=', '.join(people), companies=', '.join(firms), city=spec['city']) for v in variants]
-                    assert q['question'] in rendered
-                    assert (q['question'] == rendered[2]) == (world['profile'] == 'new_wording')
-                if kind in ['current', 'previous']:
-                    expected = (history if kind == 'previous' else state)[spec['subject'], spec['relation']]
-                elif kind == 'same_employer':
-                    expected = len({state[p, 'works_for'] for p in people}) == 1
-                elif kind == 'company_city_chain':
-                    expected = [p for p in people if state[p, 'lives_in'] == state[state[p, 'works_for'], 'headquarters']]
-                elif kind == 'director_city_chain':
-                    expected = [c for c in firms if state[state[c, 'director'], 'lives_in'] == spec['city']]
-                elif kind == 'company_directors':
-                    expected = sorted({state[c, 'director'] for c in firms})
-                elif kind == 'coworker_pairs':
-                    expected = sorted([[a, b] for a in people for b in people if a < b and state[a, 'works_for'] == state[b, 'works_for']])
-                else:
-                    expected = [p for p in people if state[p, 'works_for'] in firms]
-                    if kind == 'group_intersection':
-                        expected = [p for p in expected if state[p, 'lives_in'] == spec['city']]
-                    if kind == 'count':
-                        expected = len(expected)
-                assert answer_equal(q['answer'], expected)
-
-
-def test_generalization_profiles_and_new_entities():
-    for i in range(100):
-        for split in ['train', 'validation', 'test']:
-            w = make_world(split, i, 100+i)
-            verify_world(w)
-            heldout = update_orders(w['update_relations']) & HELD_OUT_ORDERS
-            assert bool(heldout) == (w['profile'] == 'new_order')
-            if w['profile'] == 'long_history':
-                assert len(w['episodes']) >= 80
-            else:
-                assert len(w['episodes']) < 80
-            initial = {f[0] for f in w['checks'][0]['facts']}
-            final = {f[0] for f in w['checks'][-1]['facts']}
-            assert final > initial
-
-
-def test_schedule_covers_all_worlds_and_states_before_repeating():
-    rows = [make_world('train', i, i) for i in range(7)]
-    schedule = list(training_schedule(rows, epochs=4, steps=None, seed=42))
-    assert len(schedule) == 28
-    assert schedule == list(training_schedule(rows, 4, None, 42))
-    for epoch in range(4):
-        assert sorted(i for e, i, _ in schedule if e == epoch) == list(range(7))
-    for world in range(7):
-        assert sorted(c for _, i, c in schedule if i == world) == [0, 1, 2, 3]
-    assert len(list(training_schedule(rows, 4, 2, 42))) == 2
-
-
-def test_replace_only_known_generated_files(tmp_path):
-    root = tmp_path/'data'
-    prepare(root, train=2, validation=2, test=4)
-    prepare(root, train=3, validation=2, test=4, replace=True)
-    assert len(load(root, 'train')[0]) == 3
-    (root/'keep.pt').write_text('user checkpoint')
-    with pytest.raises(ValueError, match='refusing replacement'):
-        prepare(root, train=3, validation=2, test=4, replace=True)
-    assert (root/'keep.pt').read_text() == 'user checkpoint'
-
-
-def test_writer_input_whitelist():
-    class Tokenizer:
-        def __call__(self, value, **kw):
-            return {'input_ids': list(value.encode())}
-    ep = {'id': 'e0', 'text': 'Anna lives in Rome.'}
-    modified = {**ep, 'operations': ['SECRET'], 'question': 'SECRET', 'state': 'SECRET', 'answer': 'SECRET'}
-    assert source_ids(Tokenizer(), ep) == source_ids(Tokenizer(), modified)
-
-
-@pytest.mark.parametrize('kind', ['answer', 'facts'])
-def test_gradient_through_reader_memory_update_and_earlier_write(kind):
-    model = tiny().train()
-    first = model.write(model.initial(), torch.tensor([[3, 4, 5]]))
-    first.retain_grad()
-    second = model.write(first, torch.tensor([[6, 7, 8]]))
-    second.retain_grad()
-    loss = model.loss(second, [10, 11], [12, 13, 2], kind)
-    loss.backward()
-    assert first.grad is not None and first.grad.abs().sum() > 0
-    assert second.grad is not None and second.grad.abs().sum() > 0
-    assert model.writer.source.weight.grad.abs().sum() > 0
-    assert model.writer.update.weight_hh.grad.abs().sum() > 0
-    active = model.readers if kind == 'answer' else model.decoders
-    inactive = model.decoders if kind == 'answer' else model.readers
-    assert sum(p.grad.abs().sum() for p in active.parameters() if p.grad is not None) > 0
-    assert all(p.grad is None for p in inactive.parameters())
-    assert all(p.grad is None for p in model.base.parameters())
-    assert model._active is None
-    model.close()
-
-
-def test_same_memory_multiple_questions_and_checkpoint_recomputation():
-    model = tiny()
-    memory = model.write(model.initial(), torch.tensor([[3, 4, 5]]))
-    first = model.loss(memory, [10, 11], [12, 2])
-    second = model.loss(memory, [20, 21], [22, 23, 2])
-    third = model.loss(memory, [30, 31], [32, 2], 'facts')
-    (first+second+third).backward()
-    assert model.writer.source.weight.grad.abs().sum() > 0
-    assert model.readers['0'].output.weight.grad.abs().sum() > 0
-    assert model.decoders['0'].output.weight.grad.abs().sum() > 0
-    assert model._active is None
-    model.close()
-
-
-def test_memory_content_changes_logits_and_checkpoint_roundtrip(tmp_path):
-    model = tiny().eval()
-    with torch.no_grad():
-        memory = model.write(model.initial(), torch.tensor([[3, 4, 5]]))
-        a = model.loss(memory, [10, 11], [12, 2])
-        b = model.loss(torch.zeros_like(memory), [10, 11], [12, 2])
-        assert abs(float(a-b)) > 1e-8
-        torch.save(model.weights(), tmp_path/'weights.pt')
-        second = tiny()
-        second.restore(torch.load(tmp_path/'weights.pt', weights_only=True))
-        new_memory = second.write(second.initial(), torch.tensor([[3, 4, 5]]))
-        assert torch.equal(memory, new_memory)
-        assert torch.equal(a, second.loss(new_memory, [10, 11], [12, 2]))
-    model.close()
-    second.close()
-
-
-def test_independent_record_does_not_read_old_content_and_budget_matches():
-    model = tiny('independent')
-    source = torch.tensor([[3, 4, 5]])
-    a = model.write(model.initial(), source)
-    b = model.write(torch.randn_like(a), source)
-    assert torch.equal(a[:, -1], b[:, -1])
-    assert a.numel()*a.element_size() == 6*16*4
-    model.close()
-
-
-def test_metrics_reject_bool_integer_alias_and_duplicate_fact_credit():
+def test_types_and_curriculum():
     assert not answer_equal(True, 1)
-    assert not answer_equal(['Anna'], 'Anna')
-    gold = [['Anna', 'works_for', 'Aster', 'e0']]
-    counts = fact_counts(gold*2, gold)
-    assert counts == {'tp': 1, 'predicted': 2, 'gold': 1, 'valid': True}
-    report = summarize([{'condition': 'memory', 'kind': 'facts', 'counts': counts, 'error': None}])
-    assert report['memory/facts']['precision'] == .5
-    assert not fact_counts('bad', gold)['valid']
+    assert not answer_equal(1, '1')
+    assert answer_equal(['A', 'B'], ['A', 'B'])
+    assert [curriculum(i, 100) for i in (0, 19, 20, 39, 40, 99)] == ['direct', 'direct', 'updates', 'updates', 'all', 'all']
 
 
-def test_evaluation_archives_latents_and_episodes_without_gold_inputs(tmp_path, monkeypatch):
-    from types import SimpleNamespace
-    import run
-    from memory_model import FORMAT, MODEL, REVISION
-    data = tmp_path/'data'
-    manifest = prepare(data, train=2, validation=2, test=2)
+def test_overwrite_disconnects_old_value_only():
     model = tiny()
-    class Tokenizer:
-        eos_token_id = 2
-        def __call__(self, value, **kw):
-            return {'input_ids': [3+ord(c)%50 for c in value]}
-        def apply_chat_template(self, messages, **kw):
-            assert len(messages) == 1
-            return self(messages[0]['content'])['input_ids']
-        def decode(self, tokens, **kw):
-            return '[]'
-    calls = []
-    def generate(memory, prefix, maximum, eos, kind='answer'):
-        calls.append((memory is None, kind))
-        return [8, 2], True
-    monkeypatch.setattr(model, 'generate', generate)
-    monkeypatch.setattr(run, 'tokenizer', lambda: Tokenizer())
-    monkeypatch.setattr(run, 'load_system', lambda *args: model)
-    cp = tmp_path/'model.pt'
-    from dataclasses import asdict
-    torch.save({'format': FORMAT, 'metadata': {'model': MODEL, 'revision': REVISION,
-                'config': asdict(model.cfg), 'data': manifest}, 'weights': model.weights()}, cp)
-    out = tmp_path/'evaluation'
-    args = SimpleNamespace(limit=2, max_new_tokens=1024, questions_per_state=1, data=data,
-        split='validation', checkpoint=cp, max_length=16384, output=out, device='cpu',
-        seed=42, fact_max_new_tokens=4096, decode_facts=True,
-        conditions='memory,null,shuffled,full_context,no_source')
-    run.evaluate(args)
-    assert (out/'completed.json').exists()
-    latent = torch.load(out/'memory.pt', weights_only=True)
-    assert latent['states'][0][0].shape == (1, 6, 16)
-    episodes = [json.loads(line) for line in (out/'episodes.jsonl').read_text().splitlines()]
-    assert all(set(e) == {'world', 'id', 'text', 'tokens'} for e in episodes)
-    assert any(no_memory for no_memory, _ in calls)
-    assert any(kind == 'facts' for _, kind in calls)
-    report = json.loads((out/'summary.json').read_text())
-    assert report['memory/facts']['recall'] == 0
-    assert report['memory/changed']['exact_match'] == 0
+    try:
+        first = model.write(model.initial(), [5, 6, 7], [((0, 0), [8]), ((1, 0), [9])])
+        first.values.retain_grad()
+        updated = model.write(first, [10, 11], [((0, 0), [8])])
+        model.loss(updated, [1, 7], [12, 2]).backward()
+        assert torch.equal(first.values.grad[:, 0], torch.zeros_like(first.values.grad[:, 0]))
+        assert first.values.grad[:, 1].abs().sum() > 0
+    finally:
+        model.close()
 
 
-def test_real_tiny_qwen_generation_with_cache_and_memory_scope():
-    model = tiny().eval()
-    memory = model.write(model.initial(), torch.tensor([[3, 4, 5]]))
-    for kind in ['answer', 'facts']:
-        tokens, ended = model.generate(memory, [10, 11], 3, 2, kind)
-        assert 1 <= len(tokens) <= 3
-        assert ended == (tokens[-1] == 2)
-        assert model._active is None
-    tokens, ended = model.generate(None, [10, 11], 3, 2)
-    assert 1 <= len(tokens) <= 3
-    model.close()
+def test_train_evaluate_pipeline_and_checkpoint_format(tmp_path, monkeypatch):
+    """Real tiny-model optimizer/checkpoint cycle; mocked decoding tests plumbing only."""
+    import run
+    from types import SimpleNamespace
+
+    def qs(value):
+        return [dict(kind='direct_lives_in', question='Where is A?', answer=value),
+                dict(kind='inverse_lives_in', question=f'Who lives in {value}?', answer=['A']),
+                dict(kind='same_employer', question='Do A and B share a city?', answer=False)]
+
+    episodes = [dict(text='A lives in X. B lives in Z.', operations=[['A', 'lives_in', 'X'], ['B', 'lives_in', 'Z']]),
+                dict(text='A lives in X.', operations=[['A', 'lives_in', 'X']]),
+                dict(text='A lives in Y.', operations=[['A', 'lives_in', 'Y']])]
+    world = dict(id='w', profile='standard', episodes=episodes,
+                 checks=[dict(label=label, after=after, questions=qs(value), probes=[])
+                         for label, after, value in [('initial', 1, 'X'), ('repeated', 2, 'X'), ('updated', 3, 'Y'), ('final', 3, 'Y')]],
+                 counterfactual=dict(episodes=episodes[:2]+[dict(text='A lives in W.', operations=[['A', 'lives_in', 'W']])],
+                                     question='Where is A?', answer='W'))
+    tok = Tokenizer()
+    tok.decode = lambda tokens, **kwargs: '"X"'
+    monkeypatch.setattr(run, 'tokenizer', lambda: tok)
+    monkeypatch.setattr(run, 'load', lambda *args: ([copy.deepcopy(world)], {'schema': 'software-test'}))
+    def factory(device, cfg):
+        model = tiny()
+        model.generate = lambda memory, prefix, maximum, eos: ([12, 2], True)
+        return model
+    monkeypatch.setattr(run, 'load_system', factory)
+    args = SimpleNamespace(data=tmp_path/'data', output=tmp_path/'train', device='cpu', seed=42,
+        val_worlds=1, max_length=4096, max_new_tokens=32, generation_worlds=1, dry_run=False,
+        steps=2, epochs=1, lr=.001, questions_per_state=3, val_every=2)
+    run.train(args)
+    assert (args.output/'completed.json').exists()
+    cp = torch.load(args.output/'last.pt', weights_only=True)
+    assert cp['step'] == 2
+    assert cp['weights']
+    ev = SimpleNamespace(data=args.data, output=tmp_path/'eval', device='cpu', seed=42,
+        checkpoint=args.output/'last.pt', split='validation', limit=1, max_length=4096,
+        max_new_tokens=32, questions_per_state=0, conditions='memory,null,shuffled,no_source,full_context')
+    run.evaluate(ev)
+    assert (ev.output/'completed.json').exists()
+    rows = [json.loads(s) for s in (ev.output/'predictions.jsonl').read_text().splitlines()]
+    assert {r['condition'] for r in rows} == set(ev.conditions.split(','))
+    assert any(r['kind'] == 'counterfactual' for r in rows)
+    assert 'list_recall' in json.loads((ev.output/'summary.json').read_text())['memory/inverse_lives_in']
+    cp['format'] = 'recurrent-semantic-memory-1'
+    torch.save(cp, tmp_path/'old.pt')
+    ev.checkpoint = tmp_path/'old.pt'
+    with pytest.raises(ValueError, match='incompatible checkpoint'):
+        run.evaluate(ev)

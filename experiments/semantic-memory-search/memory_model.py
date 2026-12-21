@@ -1,10 +1,11 @@
-"""Differentiable recurrent memory, question-free fact decoder and Qwen reader.
+"""Stage A: oracle write addresses, learned values, content-aware full-memory reads.
 
-Only latent tensors cross the source/application boundary. No gold entity IDs,
-addresses, triples, text retrieval or JSON write operations enter this path.
+No gold values, source text, questions or support addresses are stored in memory.
+Each live fact has one hidden_size vector. IDs determine writes only.
 """
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
+import random
 
 import torch
 from torch import nn
@@ -13,94 +14,118 @@ from torch.utils.checkpoint import checkpoint
 
 MODEL = 'Qwen/Qwen3-1.7B'
 REVISION = '70d244cc86ccca08cf5af4e1e306ecf908b1ad5e'
-FORMAT = 'recurrent-semantic-memory-1'
-FACT_PROMPT = ('Recover all currently known facts from memory. Return a JSON array of '
-               '[subject,relation,value,source_episode] rows sorted by subject then relation. '
-               'Relations: works_for, lives_in, headquarters, director. '
-               'A repeated confirmation keeps the episode that established the current value.')
-ANSWER_PROMPT = ('Answer from memory only. Return one JSON value: a sorted array of distinct '
-                 'names for a list question, a string for a name or city, an integer for a count, '
-                 'true/false for a yes/no question, or a sorted array of sorted two-name arrays '
-                 'for a pair question. Do not explain.\nQuestion: ')
+FORMAT = 'addressed-stage-a-1'
+ANSWER_PROMPT = ('Answer from memory only. Return one JSON value: a string for a single '
+                 'value, a sorted array of distinct names for a list, an integer for a count, '
+                 'true/false for a comparison, or a sorted array of sorted name pairs. '
+                 'Use null if the requested fact is unknown. Do not explain.\nQuestion: ')
 
 
 @dataclass
 class Config:
-    slots: int = 32
-    width: int = 128
-    heads: int = 4
+    heads: int = 8
     layers: tuple = (0, 1, 2, 3)
-    organization: str = 'recurrent'
+
+
+@dataclass(frozen=True)
+class Memory:
+    keys: tuple                 # integer (entity_id, relation_id) pairs, write routing only
+    addresses: torch.Tensor     # [1, N, hidden_size], frozen encodings of address labels
+    values: torch.Tensor        # [1, N, hidden_size], learned writer outputs
+
+    def to(self, device):
+        return Memory(self.keys, self.addresses.to(device), self.values.to(device))
+
+    def detach(self):
+        return Memory(self.keys, self.addresses.detach(), self.values.detach())
+
+    def replace(self, keys, addresses, values):
+        if len(set(keys)) != len(keys):
+            raise ValueError('duplicate write address in one message')
+        if addresses.shape != values.shape or values.shape[1] != len(keys):
+            raise ValueError('invalid write shapes')
+        rows = list(self.keys)
+        addr = list(self.addresses.unbind(1))
+        vals = list(self.values.unbind(1))
+        for i, key in enumerate(keys):
+            if key in rows:
+                at = rows.index(key)
+                vals[at] = values[:, i]  # untouched rows remain exactly unchanged
+            else:
+                rows.append(key)
+                addr.append(addresses[:, i])
+                vals.append(values[:, i])
+        return Memory(tuple(rows), torch.stack(addr, 1), torch.stack(vals, 1))
+
+    def control(self, kind, seed=0):
+        if kind == 'memory':
+            return self
+        if kind == 'null':
+            return Memory(self.keys, self.addresses, torch.zeros_like(self.values))
+        if kind == 'shuffled':
+            # Permute values within each relation; addresses, count and value multiset stay fixed.
+            perm = list(range(len(self.keys)))
+            rng = random.Random(seed)
+            for relation in sorted({r for _, r in self.keys}):
+                indices = [i for i, (_, r) in enumerate(self.keys) if r == relation]
+                rng.shuffle(indices)
+                for i, j in zip(indices, indices[1:] + indices[:1]):
+                    perm[i] = j
+            return Memory(self.keys, self.addresses, self.values[:, perm])
+        raise ValueError(kind)
 
 
 class Writer(nn.Module):
-    """Learned slot queries read a message and update a persistent latent bank.
-
-    Slot indices have no assigned entity/relation meaning. Dense attention is
-    deliberately the first addressing mechanism; organization must be measured.
-    """
     def __init__(self, hidden, cfg):
         super().__init__()
-        self.cfg = cfg
-        self.source = nn.Linear(hidden, cfg.width)
-        self.slot_queries = nn.Parameter(torch.randn(1, cfg.slots, cfg.width)*0.02)
-        self.read_source = nn.MultiheadAttention(cfg.width, cfg.heads, batch_first=True)
-        if cfg.organization == 'recurrent':
-            self.read_state = nn.MultiheadAttention(cfg.width, cfg.heads, batch_first=True)
-            self.update = nn.GRUCell(cfg.width*2, cfg.width)
-        else:
-            self.norm = nn.LayerNorm(cfg.width)
-            self.record = nn.Linear(cfg.width, cfg.width)
+        self.norm = nn.LayerNorm(hidden)
+        self.query = nn.Linear(hidden, hidden)
+        self.attention = nn.MultiheadAttention(hidden, cfg.heads, batch_first=True)
+        self.output = nn.Sequential(nn.LayerNorm(hidden), nn.Linear(hidden, hidden),
+                                    nn.GELU(), nn.Linear(hidden, hidden), nn.LayerNorm(hidden))
 
-    def forward(self, previous, source):
-        content = self.source(source.float())
-        if self.cfg.organization == 'independent':
-            # Matched S x d persistent budget; one independent vector per episode,
-            # FIFO eviction when full. Not allowed to consult previous content.
-            q = self.slot_queries[:, :1].expand(source.shape[0], -1, -1)
-            item, _ = self.read_source(q, content, content, need_weights=False)
-            return torch.cat([previous[:, 1:], self.record(self.norm(item))], dim=1)
-        q = previous + self.slot_queries
-        message, _ = self.read_source(q, content, content, need_weights=False)
-        neighbors, _ = self.read_state(q, previous, previous, need_weights=False)
-        update = torch.cat([message, neighbors], dim=-1)
-        return self.update(update.flatten(0, 1), previous.flatten(0, 1)).reshape_as(previous)
+    def forward(self, source, addresses):
+        source = self.norm(source.float())
+        query = self.query(self.norm(addresses.float()))
+        value, _ = self.attention(query, source, source, need_weights=False)
+        return self.output(value)
 
 
 class Reader(nn.Module):
     def __init__(self, hidden, cfg):
         super().__init__()
-        self.query = nn.Linear(hidden, cfg.width, bias=False)
-        self.attention = nn.MultiheadAttention(cfg.width, cfg.heads, batch_first=True)
-        self.output = nn.Linear(cfg.width, hidden, bias=False)
+        self.norm = nn.LayerNorm(hidden)
+        self.key_address = nn.Linear(hidden, hidden, bias=False)
+        self.key_content = nn.Linear(hidden, hidden, bias=False)
+        self.value_address = nn.Linear(hidden, hidden, bias=False)
+        self.value_content = nn.Linear(hidden, hidden, bias=False)
+        self.attention = nn.MultiheadAttention(hidden, cfg.heads, batch_first=True)
         self.gate = nn.Parameter(torch.tensor(-2.0))
 
     def forward(self, hidden, memory):
-        q = self.query(hidden.float())
-        value, _ = self.attention(q, memory, memory, need_weights=False)
-        return (self.output(value)*torch.sigmoid(self.gate)).to(hidden.dtype)
+        if not memory.keys:
+            return torch.zeros_like(hidden)
+        a, v = self.norm(memory.addresses.float()), self.norm(memory.values.float())
+        keys = self.key_address(a) + self.key_content(v)
+        # Include entity identity in the read payload for inverse/list questions.
+        values = self.value_address(a) + self.value_content(v)
+        read, _ = self.attention(self.norm(hidden.float()), keys, values, need_weights=False)
+        return (read * torch.sigmoid(self.gate)).to(hidden.dtype)
 
 
 class System(nn.Module):
     def __init__(self, base, cfg):
         super().__init__()
-        if cfg.slots < 1 or cfg.width < 1 or cfg.width % cfg.heads:
-            raise ValueError('invalid slot/width/head configuration')
-        if cfg.organization not in ('recurrent', 'independent'):
-            raise ValueError('unknown organization')
+        hidden = base.config.hidden_size
+        if cfg.heads < 1 or hidden % cfg.heads:
+            raise ValueError('heads must divide hidden_size')
         if not cfg.layers or len(set(cfg.layers)) != len(cfg.layers) or any(
                 i < 0 or i >= len(base.model.layers) for i in cfg.layers):
             raise ValueError('invalid injection layers')
         self.base = base.requires_grad_(False).eval()
         self.cfg = cfg
-        hidden = base.config.hidden_size
-        self.writer = Writer(hidden, cfg)
-        # Distinct read interfaces; shared frozen LLM supplies the output vocabulary.
-        self.readers = nn.ModuleDict({str(i): Reader(hidden, cfg) for i in cfg.layers})
-        self.decoders = nn.ModuleDict({str(i): Reader(hidden, cfg) for i in cfg.layers})
-        self.writer.to(self.device)
-        self.readers.to(self.device)
-        self.decoders.to(self.device)
+        self.writer = Writer(hidden, cfg).to(self.device)
+        self.readers = nn.ModuleDict({str(i): Reader(hidden, cfg) for i in cfg.layers}).to(self.device)
         self._active = None
         self._handles = [base.model.layers[i].register_forward_hook(self._hook(i)) for i in cfg.layers]
 
@@ -114,47 +139,63 @@ class System(nn.Module):
         return self
 
     def initial(self):
-        return torch.zeros(1, self.cfg.slots, self.cfg.width, device=self.device)
+        empty = torch.empty(1, 0, self.base.config.hidden_size, device=self.device)
+        return Memory((), empty, empty.clone())
 
     def _hook(self, index):
         def apply(module, inputs, output):
             if self._active is None:
                 return output
-            memory, kind = self._active
             hidden = output[0] if isinstance(output, tuple) else output
-            interface = self.decoders if kind == 'facts' else self.readers
-            hidden = hidden + interface[str(index)](hidden, memory)
+            hidden = hidden + self.readers[str(index)](hidden, self._active)
             return (hidden, *output[1:]) if isinstance(output, tuple) else hidden
         return apply
 
     @contextmanager
-    def reading(self, memory, kind):
+    def reading(self, memory):
         if self._active is not None:
             raise RuntimeError('nested memory scope')
-        self._active = (memory, kind)
+        self._active = memory
         try:
             yield
         finally:
             self._active = None
 
-    def write(self, memory, input_ids):
+    @torch.no_grad()
+    def encode(self, ids):
         if self._active is not None:
-            raise RuntimeError('writer must not run inside a question/decoder scope')
-        with torch.no_grad():
-            source = self.base.model(input_ids=input_ids, use_cache=False).last_hidden_state
-        return self.writer(memory, source)
+            raise RuntimeError('source encoder must not read application memory')
+        if not ids:
+            raise ValueError('empty source/address')
+        ids = torch.tensor([ids], device=self.device)
+        return self.base.model(input_ids=ids, use_cache=False).last_hidden_state.float()
 
-    def loss(self, memory, prefix, target, kind='answer'):
-        if not prefix or not target or kind not in ('answer', 'facts'):
-            raise ValueError('invalid loss input')
+    def write(self, memory, input_ids, specifications):
+        """specifications: [(integer_address, address_label_token_ids), ...]. No values."""
+        if not specifications:
+            return memory
+        source = self.encode(input_ids)
+        keys, address_vectors = [], []
+        for key, ids in specifications:
+            keys.append(key)
+            if key in memory.keys:
+                address_vectors.append(memory.addresses[:, memory.keys.index(key)])
+            else:
+                address_vectors.append(self.encode(ids)[:, -1])
+        addresses = torch.stack(address_vectors, 1)
+        values = self.writer(source, addresses)
+        return memory.replace(keys, addresses, values)
+
+    def loss(self, memory, prefix, target):
+        if not prefix or not target:
+            raise ValueError('empty prefix/target')
         ids = torch.tensor([prefix+target], device=self.device)
-        def application(m):
-            # Closure re-enters the correct scope during checkpoint recomputation;
-            # never rely on mutable hooks left active after a forward call.
-            with self.reading(m, kind):
+        def application(values):
+            active = Memory(memory.keys, memory.addresses, values)
+            with self.reading(active):
                 hidden = self.base.model(input_ids=ids, use_cache=False).last_hidden_state
             return hidden[:, len(prefix)-1:-1]
-        h = checkpoint(application, memory, use_reentrant=False) if torch.is_grad_enabled() else application(memory)
+        h = checkpoint(application, memory.values, use_reentrant=False) if torch.is_grad_enabled() else application(memory.values)
         targets = ids[0, len(prefix):]
         def chunk_loss(states, labels):
             return F.cross_entropy(self.base.lm_head(states).float(), labels, reduction='sum')
@@ -166,9 +207,9 @@ class System(nn.Module):
         return loss/len(targets)
 
     @torch.no_grad()
-    def generate(self, memory, prefix, max_new_tokens, eos, kind='answer'):
+    def generate(self, memory, prefix, max_new_tokens, eos):
         ids = torch.tensor([prefix], device=self.device)
-        with self.reading(memory, kind) if memory is not None else nullcontext():
+        with self.reading(memory) if memory is not None else nullcontext():
             result = self.base.generate(input_ids=ids, attention_mask=torch.ones_like(ids),
                                        do_sample=False, max_new_tokens=max_new_tokens,
                                        eos_token_id=eos, pad_token_id=eos, use_cache=True)
@@ -176,8 +217,7 @@ class System(nn.Module):
         return tokens, bool(tokens and tokens[-1] == eos)
 
     def weights(self):
-        names = {n for n, p in self.named_parameters() if p.requires_grad}
-        return {n: v.detach().cpu().clone() for n, v in self.state_dict().items() if n in names}
+        return {n: p.detach().cpu().clone() for n, p in self.named_parameters() if p.requires_grad}
 
     def restore(self, weights):
         if set(weights) != set(self.weights()):
@@ -213,6 +253,23 @@ def prompt(tok, text):
     return ids['input_ids'] if hasattr(ids, 'keys') else ids
 
 
+
 def source_ids(tok, episode):
-    # Strict whitelist: no operations, questions, answers, future events or state.
-    return tok(f"Episode {episode['id']}: {episode['text']}", add_special_tokens=False)['input_ids']
+    return tok(episode['text'], add_special_tokens=False)['input_ids']
+
+
+class AddressBook:
+    """World-local stable IDs; only oracle subjects/relations cross the write boundary."""
+    def __init__(self):
+        self.entities = {}
+        self.relations = {}
+
+    def specifications(self, tok, episode):
+        out = []
+        for operation in episode['operations']:
+            subject, relation = operation[:2]  # deliberately ignore the annotated value
+            e = self.entities.setdefault(subject, len(self.entities))
+            r = self.relations.setdefault(relation, len(self.relations))
+            label = f'Entity: {subject}. Property: {relation.replace("_", " ")}. Address:'
+            out.append(((e, r), tok(label, add_special_tokens=False)['input_ids']))
+        return out

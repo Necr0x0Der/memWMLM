@@ -1,122 +1,155 @@
-# Recurrent vector memory: writer, update, fact decoder and reader
+# Stage A: addressed fact memory
 
-This replaces the text-to-JSON/SQLite extraction experiment and the earlier
-retrieval pilot. Those implementations have been removed from this directory;
-previous commits and local `runs/` artifacts remain available. Extraction LoRA
-checkpoints are not compatible with this model.
+Implementation of the design agreed in the discussion of
+[#31](https://github.com/Necr0x0Der/memWMLM/issues/31):
 
-The experiment follows the runtime-memory goal in `docs/directions.md`: content
-is written into tensors; the answer loss trains the writing/reading interface.
-There is no SQL fact store, text retrieval, supplied entity address, or gold fact
-input to the writer.
-
-## Computation
-
-```
-episode text + previous latent bank -> writer/update -> new latent bank
-                                                       |-> fact decoder -> state labels
-                                                       |-> Qwen reader + question -> answer
+```text
+message + gold write addresses → writer → fact memory
+question + all current memory → reader inside Qwen → answer
 ```
 
-`memory_model.py` freezes Qwen3-1.7B. Each source message is encoded separately
-without questions. A trainable projection and attention read its hidden states.
-For the recurrent variant, learned slot queries plus old state attend to source
-and old memory; a GRU updates the slots. No entity is assigned a slot in advance.
-This is dense learned addressing, not a proven entity-binding algorithm.
+This replaces the previous recurrent experiment. The shared `32 × 128` bank,
+GRU, whole-state JSON reconstruction, independent FIFO, and episodic archive
+have been removed from the active implementation. Historical results under
+`runs/semantic-memory-search/` are preserved; their metrics do not describe
+Stage A. Old datasets and checkpoints are rejected by format version. Generate
+new data in a separate directory, such as `runs/semantic-memory-search/stage-a/data`.
 
-The default bank is 32 x 128 float32 values (16,384 bytes). Reader projections
-produce attention keys/values from it. Separate gated cross-attention modules in
-Qwen layers 0-3 provide (a) question-conditioned answering and (b) question-free
-fact decoding. Both use the frozen Qwen output head. The fact decoder outputs
-current `[subject, relation, value, establishing_episode]` rows; these outputs are
-supervision/diagnostics and are never fed to the answering reader.
+## Stored representation
 
-The loss is mean answer-token CE over sampled questions plus weighted mean
-fact-output-token CE. During training the entire selected message prefix is
-unrolled without detaching memory. Gradients propagate through reader/decoder,
-latent state, recurrent updates and earlier writes. Source Qwen and base weights
-are frozen; no gradient to them is claimed. New content is written by a forward
-pass, not optimized into model weights at inference. The memory starts empty for
-each world, but remains persistent across the messages of that world.
+Each address is a pair of integer IDs `(entity_id, relation_id)`. A registry
+assigns stable IDs when a subject/relation first appears within a world.
+Numeric IDs route writes only; they are not a learned vocabulary of names.
 
-The `independent` control writes one vector per episode without consulting old
-content and appends it to a FIFO of the same size. This matches persistent vector
-bytes and read capacity, not trainable parameter counts. It is not the previous
-16-vector passage model, and a single record size cannot settle all architecture
-choices.
+Each record contains:
 
-## Data and scope
+- its address and an address representation of dimension `hidden_size`;
+- **one value vector of dimension `hidden_size`**, produced by the writer.
 
-`worlds.py` generates 10,000 train / 500 validation / 500 test worlds by default.
-Each world has four state checkpoints and 42 QA targets, plus one counterfactual
-branch/QA. Training has 420,000 QA targets (some deliberately repeated across
-initial/repeated states), not 420,000 unique questions. Counterfactual branches
-currently serve as evaluation controls rather than training examples.
+Interface vectors are stored in float32. Value bytes, address-representation
+bytes, and logical ID bytes are reported separately; these are not the total
+process memory footprint. Width is not reduced to 128/256. One vector per value
+still imposes a capacity limit: exact retention of arbitrary strings is not guaranteed.
 
-Ordinary worlds have 4-12 people, 3-6 companies and 3-6 cities. Messages can mention
-multiple entities and relations. The four relations remain employer, home city,
-company headquarters and company director. Streams include initialization,
-paraphrased repeats, additions of new entities and 6-16 single-valued changes in
-varied orders. Each relation has four ordinary source phrasings. Group questions
-have two ordinary templates. Questions cover group intersections, employer/city
-and director/city chains, lists, counts, all-group comparisons, coworker pairs,
-and previous values of each relation. The Boolean groups are sampled to avoid a
-near-constant false answer; manifest answer-frequency statistics remain visible.
+**Gold values are not copied into memory.** From the annotated `operations`
+field, the writer receives only the subject and relation. A learned module
+extracts the value from the complete message text. There is no symbolic answer
+executor in the model and no source text in the answering prompt.
 
-All names are disjoint between splits. Test has 125 worlds per profile:
+## Writing and updating
 
-- `standard`: ordinary patterns with unseen names;
-- `new_order`: two exact four-update relation orders absent from train/validation;
-- `long_history`: 80-96 messages, up to 16 people/eight companies, 25-40 changes;
-- `new_wording`: a reserved source-clause phrasing and group-question template.
+The shared frozen Qwen3-1.7B encodes a message into a sequence of states.
+An address is encoded separately as `Entity: ... Property: ... Address:`; the
+last state of this sequence becomes its address representation. Names are
+therefore represented through text rather than opaque training-only embeddings,
+allowing test names to be unseen during training.
 
-These isolate specific distribution changes, not all forms of compositional
-generalization. Query specifications, operations, current-state labels and source
-IDs are supervision/audit metadata, never writer inputs. All QA answers and
-supports are checked by replaying the episode stream; tests also parse the
-rendered texts independently. Exact duplicate streams are rejected per split.
+The writer builds a query from the address representation and cross-attends to
+states of the **entire** message. An MLP produces one value vector. A message
+can write several addresses, such as properties of two different people.
 
-The main run is four shuffled epochs (40,000 steps for 10,000 worlds). Every
-world is visited once per epoch, with state-checkpoint rotation covering all four
-states over four epochs. Each visit samples QA targets, reads probes and decodes
-the entire fact state. Validation CE uses 32 fixed worlds every 500 steps. The
-two-step smoke remains only a software check. No convergence or runtime guarantee
-is implied by this starting budget.
+A new address adds a row. An existing address **replaces only that row's value**;
+other values and address representations remain unchanged. The old value is
+not used to calculate the new one. This supports explicit `SET` operations,
+not relative changes such as "increase by 100", sets, or questions about past
+values. Repeated assertions write to the same row instead of adding rows.
+Memory resets between independent worlds, but persists across a world's messages.
 
-The ontology and updates remain synthetic and explicit. Ambiguous identities,
-uncertain claims, negation, arbitrary properties and natural text are not covered.
-The default bank is often larger than source text; this does not establish
-compression. The longer streams test retention/interference beyond the initial
-smoke, not universal world modeling.
+## Reading
 
-## Episodic archive and controls
+Trainable gated cross-attention modules run after Qwen blocks 0–3. Their queries
+come from question and generated-answer token states. Keys depend on both the
+address and value vector. Read payloads also contain both components: inverse
+questions need the identity of the entity that owns a value.
 
-Evaluation writes source text and token IDs into `episodes.jsonl`, and latent
-states into `memory.pt`. This is a raw episodic archive, not a learned compressed
-episodic store. Memory-only answering never reads it. Latent snapshots are linked
-to the world and message-prefix length; there is no hard per-slot source link.
-Source attribution is tested through decoded fact labels, not guaranteed by a
-pointer table. Include this archive and metadata when reporting total storage.
+The reader sees all live records. It receives no gold answer address, supporting
+fact list, generator operations, or original messages. Multiple records can be
+read; exact enumeration and reasoning must be learned rather than assumed as
+properties of attention. Reading is linear in the record count for each
+query/head/layer. There is no fast index in this implementation.
 
-Evaluation compares memory, zero memory, another world's memory, frozen full
-context and frozen no-source. It reports per-question-type exact match,
-changed/untouched probes, counterfactual follow accuracy and optional fact
-precision/recall/F1 including provenance. Invalid or truncated generations fail.
-Controls use identical questions/targets; full context is a diagnostic reference,
-not a matched training-parameter comparison. Empty/shuffled controls alone do
-not prove content fidelity: counterfactual following also matters.
+## Training and data
 
-## Running and current evidence
+The writer and reader modules are trained. Qwen's backbone and output head are
+frozen; this version has no LoRA. The objective is mean cross-entropy over answer
+tokens and EOS. Gradients flow from answers through the reader into written
+values and the writer. Once replaced, a stale vector cannot affect subsequent
+answers; questions asked before replacement train the earlier record.
 
-Use [RUNBOOK.md](RUNBOOK.md). GPU training is performed by the user. Local checks
-use tiny random Qwen models for gradient flow and controlled evaluation outputs;
-they do not establish learned memory quality. No new GPU training has been run.
-A former JSON extraction score or checkpoint cannot be reported as a result of
-this vector-memory experiment.
+The generator retains message streams, auditable state, and operation labels.
+It now has 10 single-valued relations: `works_for`, `lives_in`, `headquarters`,
+`director`, `supervisor`, `job_title`, `favorite_food`, `primary_language`,
+`access_code`, and `founded_year`. Values are represented as strings, including
+codes and years. General arithmetic is not tested.
 
-Local data preparation produced 316,719 train messages and 420,000 train QA
-targets, plus 21,000 QA targets each in validation/test. All 11,000 worlds passed
-state/answer replay and independent parsing of rendered source clauses. Full
-tokenizer preflight passed without truncation: maximum prompt+target lengths
-were 528 train, 515 validation and 704 test tokens; the longest QA target was
-179 tokens. These are preparation checks, not learned-memory results.
+Questions cover direct lookup for each relation, inverse lookup by value across
+all entities, empty inverse results, group filtering, intersections, counts,
+employer comparisons, coworker pairs, and company/director chains. Questions
+about previous values have been removed: Stage A has no episodic memory.
+Names are disjoint across train/validation/test. Test has four profiles: unseen
+names, held-out update orders for the four original relations, long histories,
+and held-out message/group-question wording. Direct and inverse question
+wording does not yet have a separate held-out set.
+
+The curriculum uses fractions of the step budget:
+
+1. First 20%: direct questions about the initial state.
+2. Next 20%: direct questions before/after an update in one training example.
+3. Last 60%: direct, inverse, and group questions at different state checkpoints.
+
+Transitions are scheduled, not triggered by achieved quality. Start a long run
+only after a diagnostic run. In phases 2–3, eligible examples include a paired
+alternative: the same question and address, but a different value in the final
+message. The validation distribution stays fixed throughout training.
+
+## Evaluation protocol and limitations
+
+The initial seed is 42. Checkpoints are selected by validation answer CE;
+free-generation predictions on fixed validation worlds are saved starting at
+step 0. Do not select settings on test. `--questions-per-state 0` uses every
+question. With question sampling, the final phase takes at least one direct,
+one inverse, and one group question, plus changed/untouched fact probes.
+
+Required evaluation conditions:
+
+- `memory`: written values;
+- `null`: zero values **with addresses preserved**;
+- `shuffled`: values permuted within each relation, with addresses preserved;
+- `no_source`: memory modules disabled;
+- `full_context`: the original stream in frozen Qwen's context, without memory modules;
+- a paired counterfactual write with a different employer value.
+
+Shuffling preserves the record count and each relation's value multiset. For a
+relation with one record or identical values, the intervention may change
+nothing. The text baseline has no trained interfaces and is not a comparison
+with matched trainable parameter counts.
+
+Report exact match by question type, list precision/recall, changed and untouched
+answers, counterfactual answers, and memory size. Invalid JSON and truncated
+generations fail; do not change scoring rules after inspecting results.
+
+Useful memory should outperform null/shuffled controls on a fixed validation
+sample, follow changed values, and retain answers about other facts. A low CE
+or one correct answer does not demonstrate this. Before claiming a research
+result, record a separate issue with evaluation size, numerical thresholds,
+confidence intervals, and budget. This implementation and its CPU checks are
+not a Qwen training result.
+
+See [RUNBOOK.md](RUNBOOK.md). The historical run and its source archive remain in
+`runs/semantic-memory-search/worlds/recurrent-seed42/recurrent-seed42/`.
+
+## Implementation status, 2026-12-21
+
+Nine local CPU tests passed, including an optimizer step and a save/load cycle
+with tiny random Qwen. Generation is mocked in the integration test to check
+pipeline wiring; an actual tiny-model `generate` call is tested separately.
+A diagnostic dataset of 64/16/16 worlds was prepared locally under
+`runs/semantic-memory-search/stage-a/diagnostic-data`. Preflight with the actual
+local tokenizer passed: maximum prompt+target lengths were 187 train tokens and
+190 validation tokens, without truncation. The report is at
+`runs/semantic-memory-search/stage-a/preflight/preflight.json`.
+Test data was generated and checked for consistency; no model was evaluated on it.
+Qwen3-1.7B training/evaluation has not run, and there are no quality results.
+The next step is the GPU smoke test in RUNBOOK with a fresh output directory.
+Data and preflight directories already exist in the original working copy;
+they need not be recreated there. These ignored artifacts are not included in Git.

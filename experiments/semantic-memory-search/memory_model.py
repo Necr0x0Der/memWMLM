@@ -40,6 +40,11 @@ class Memory:
     def detach(self):
         return Memory(self.keys, self.addresses.detach(), self.values.detach())
 
+    def select(self, key):
+        """Diagnostic oracle read: retain one existing record, without rewriting it."""
+        index = self.keys.index(key)
+        return Memory((key,), self.addresses[:, index:index+1], self.values[:, index:index+1])
+
     def replace(self, keys, addresses, values):
         if len(set(keys)) != len(keys):
             raise ValueError('duplicate write address in one message')

@@ -232,7 +232,8 @@ def test_train_evaluate_pipeline_and_checkpoint_format(tmp_path, monkeypatch):
     from types import SimpleNamespace
 
     def qs(value):
-        return [dict(kind='direct_lives_in', question='Where is A?', answer=value),
+        return [dict(kind='direct_lives_in', question='Where is A?', answer=value,
+                     query=dict(kind='current', subject='A', relation='lives_in')),
                 dict(kind='inverse_lives_in', question=f'Who lives in {value}?', answer=['A']),
                 dict(kind='same_employer', question='Do A and B share a city?', answer=False)]
 
@@ -270,6 +271,33 @@ def test_train_evaluate_pipeline_and_checkpoint_format(tmp_path, monkeypatch):
     assert {r['condition'] for r in rows} == set(ev.conditions.split(','))
     assert any(r['kind'] == 'counterfactual' for r in rows)
     assert 'list_recall' in json.loads((ev.output/'summary.json').read_text())['memory/inverse_lives_in']
+    # Same checkpoint, direct questions, paired full-bank vs oracle diagnostics on train.
+    oracle_eval = copy.copy(ev)
+    oracle_eval.output = tmp_path/'oracle-eval'
+    oracle_eval.split = 'train'
+    oracle_eval.question_set = 'direct'
+    oracle_eval.conditions = 'memory,oracle,oracle_null,oracle_shuffled,no_source'
+    run.evaluate(oracle_eval)
+    diagnostic = [json.loads(s) for s in (oracle_eval.output/'predictions.jsonl').read_text().splitlines()]
+    assert all(r['kind'] in ('direct_lives_in', 'counterfactual') for r in diagnostic)
+    assert all(r['read_records'] == 1 for r in diagnostic if r['condition'].startswith('oracle'))
+    assert all(r['read_records'] == 2 for r in diagnostic if r['condition'] == 'memory')
+    assert {r['condition'] for r in diagnostic if r['kind'] == 'counterfactual'} == {
+        'memory', 'oracle', 'oracle_null', 'oracle_shuffled'}
+    oracle_eval.question_set = 'all'
+    with pytest.raises(ValueError, match='question-set direct'):
+        run.evaluate(oracle_eval)
+    # Separate oracle training starts fresh and uses only direct questions throughout.
+    oracle_args = copy.copy(args)
+    oracle_args.read_scope = 'oracle'
+    oracle_args.output = tmp_path/'oracle-train'
+    run.train(oracle_args)
+    oracle_cp = torch.load(oracle_args.output/'last.pt', weights_only=True)
+    assert oracle_cp['metadata']['args']['read_scope'] == 'oracle'
+    logs = [json.loads(s) for s in (oracle_args.output/'metrics.jsonl').read_text().splitlines()]
+    assert all(r['stage'] == 'oracle' for r in logs if 'answer_ce' in r)
+    generated = json.loads((oracle_args.output/'validation-2.json').read_text())['predictions']
+    assert all(r['read_records'] == 1 and r['condition'].startswith('oracle') for r in generated)
     legacy = tiny('address_content')
     try:
         legacy_cp = copy.deepcopy(cp)
@@ -317,5 +345,53 @@ def test_key_mode_separates_selection_from_read_payload(mode):
         else:
             assert reader.key_content.weight.grad is None
         assert ('readers.0.key_content.weight' in model.weights()) == (mode == 'address_content')
+    finally:
+        model.close()
+
+
+def test_oracle_selects_by_address_not_answer_and_shuffles_before_selection():
+    from run import oracle_record, read_condition
+    book = AddressBook()
+    book.entities = {'A': 7, 'B': 3}
+    book.relations = {'lives_in': 9, 'works_for': 2}
+    addresses = torch.randn(1, 3, 8)
+    values = torch.randn(1, 3, 8, requires_grad=True)
+    bank = Memory(((3, 9), (7, 2), (7, 9)), addresses, values)
+    q = dict(query=dict(kind='current', subject='A', relation='lives_in'), answer='never passed')
+    selected = oracle_record(bank, book, q)
+    assert selected.keys == ((7, 9),)
+    torch.testing.assert_close(selected.values, values[:, 2:3])
+    selected.values.sum().backward()
+    assert values.grad[:, :2].abs().sum() == 0
+    assert values.grad[:, 2:].abs().sum() > 0
+    corrupted = {**q, 'answer': 'WRONG', 'support': ['WRONG']}
+    torch.testing.assert_close(oracle_record(bank, book, corrupted).values, selected.values)
+    shuffled = read_condition(bank, book, q, 'oracle_shuffled', 42)
+    assert shuffled.keys == selected.keys
+    torch.testing.assert_close(shuffled.addresses, selected.addresses)
+    torch.testing.assert_close(shuffled.values, values[:, :1])
+    assert read_condition(bank, book, q, 'oracle_null', 42).values.abs().sum() == 0
+    with pytest.raises(ValueError, match='direct current-fact'):
+        oracle_record(bank, book, dict(query=dict(kind='inverse')))
+
+
+def test_oracle_ignores_keys_but_trains_writer_through_value():
+    model = tiny('address_content')
+    try:
+        memory = model.write(model.initial(), [5, 6, 7], [((0, 0), [8]), ((1, 0), [9])])
+        selected = memory.select((0, 0))
+        reader = model.readers['0']
+        hidden = torch.randn(1, 2, 32)
+        before = reader(hidden, selected)
+        with torch.no_grad():
+            reader.key_address.weight.add_(100 * torch.randn_like(reader.key_address.weight))
+            reader.key_content.weight.add_(100 * torch.randn_like(reader.key_content.weight))
+        torch.testing.assert_close(before, reader(hidden, selected))
+        model.loss(selected, [1, 7], [12, 2]).backward()
+        assert model.writer.attention.in_proj_weight.grad.abs().sum() > 0
+        assert reader.value_content.weight.grad.abs().sum() > 0
+        # Fused attention backward may leave floating-point residuals for softmax([x]).
+        torch.testing.assert_close(reader.key_content.weight.grad,
+                                   torch.zeros_like(reader.key_content.weight), atol=1e-8, rtol=0)
     finally:
         model.close()

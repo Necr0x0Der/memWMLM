@@ -65,7 +65,7 @@ both arms, so the reader can return entity identities as well as property values
 Address-only keys do not provide direct content-based selection for inverse
 questions; those questions remain in the comparison to measure that tradeoff.
 
-The reader sees all live records. It receives no gold answer address, supporting
+The normal reader sees all live records. It receives no gold answer address, supporting
 fact list, generator operations, or original messages. Multiple records can be
 read; exact enumeration and reasoning must be learned rather than assumed as
 properties of attention. Reading is linear in the record count for each
@@ -175,3 +175,32 @@ The checkpoint configuration records `reader_key`. Original Stage-A checkpoints
 without that field are evaluated as `address_content`; their behavior is preserved.
 For fixed query states, changing content cannot change address-only keys. Content
 can still affect later query states through earlier memory reads.
+
+## Oracle-read diagnostics
+
+`evaluate --question-set direct` restricts evaluation to direct current-fact
+questions and update/untouched probes. Additional conditions `oracle`, `oracle_null`,
+and `oracle_shuffled` select one record using the annotated subject/relation.
+This deliberately bypasses normal learned addressing; target values are never
+inserted. Value shuffling happens within the full relation bank before selection.
+Normal full-bank conditions remain available in the same run for paired comparison.
+`--split train` enables free-generation diagnostics on familiar worlds.
+
+`train --read-scope oracle` is a separate, fresh-start direct-QA experiment. It
+writes the same streams and trains the writer/value reader through answer loss,
+but supplies the correct record for each answer. It samples state checkpoints
+throughout training instead of progressing to inverse/group questions. Oracle
+validation conditions are explicitly labeled. Failed oracle evaluation of an
+ordinary checkpoint is not sufficient to diagnose information loss, because
+single-record reads change the distribution seen by the trained reader.
+
+With one record, attention's selection weight is 1, so query/key scoring is not
+tested. Success would establish a usable value channel under gold selection,
+not autonomous retrieval. See RUNBOOK section 7 for existing-checkpoint validation,
+train diagnostics, and the optional 300-step separate oracle-training experiment.
+
+Software validation for the oracle diagnostic: 13 CPU tests passed, including
+address-only selection, gradient isolation of the selected record, whole-bank
+shuffling before selection, unchanged single-record output under key changes,
+and the tiny-model oracle train/evaluate pipeline. No GPU diagnostic or training
+run was started by this code change.

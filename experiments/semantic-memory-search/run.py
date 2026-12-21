@@ -1,4 +1,4 @@
-"""Train/evaluate Stage A. Gold addresses are supplied only for writes, never reads."""
+"""Stage A training/evaluation, plus explicit oracle-read diagnostics for direct QA."""
 import argparse
 from collections import defaultdict
 from dataclasses import asdict
@@ -28,9 +28,40 @@ def unroll(model, tok, episodes):
     return states, book
 
 
+def oracle_record(memory, book, question):
+    """Select by annotated subject/relation, never by target value or source support."""
+    query = question.get('query', {})
+    if query.get('kind') != 'current':
+        raise ValueError('oracle reads require a direct current-fact question with a query annotation')
+    key = (book.entities[query['subject']], book.relations[query['relation']])
+    return memory.select(key)
+
+
+def counterfactual_question(world):
+    fork = world['counterfactual']
+    operations = fork['episodes'][-1]['operations']
+    if len(operations) != 1:
+        raise ValueError('counterfactual diagnostic requires one updated address')
+    subject, relation = operations[0][:2]
+    return {**fork, 'kind': 'counterfactual',
+            'query': {'kind': 'current', 'subject': subject, 'relation': relation}}
+
+
+def read_condition(memory, book, question, condition, seed):
+    """Shuffle the whole bank BEFORE selecting the oracle row; preserve its address."""
+    if condition.startswith('oracle'):
+        control = {'oracle': 'memory', 'oracle_null': 'null', 'oracle_shuffled': 'shuffled'}[condition]
+        return oracle_record(memory.control(control, seed), book, question)
+    if condition in ('memory', 'null', 'shuffled'):
+        return memory.control(condition, seed)
+    if condition in ('no_source', 'full_context'):
+        return None
+    raise ValueError(f'unknown read condition: {condition}')
+
+
 def selected_questions(world, check, count, seed, stage='all'):
     pool = check['questions']
-    if stage in ('direct', 'updates'):
+    if stage in ('direct', 'updates', 'oracle'):
         pool = [q for q in pool if q['kind'].startswith('direct_')]
     rng = random.Random(f'{seed}:{world["id"]}:{check["label"]}:{stage}')
     if not pool:
@@ -55,7 +86,9 @@ def curriculum(step, total):
     return 'direct' if fraction < .2 else ('updates' if fraction < .4 else 'all')
 
 
-def objective(model, tok, world, check_index, count, seed, stage='all'):
+def objective(model, tok, world, check_index, count, seed, stage='all', read_scope='full'):
+    if read_scope == 'oracle':
+        stage = 'oracle'
     chosen = [check_index]
     # Train both sides of replacement in the same graph/step when using the updated checkpoint.
     if check_index == 2:
@@ -67,18 +100,21 @@ def objective(model, tok, world, check_index, count, seed, stage='all'):
         check = world['checks'][index]
         memory = states[check['after']-1]
         for q in selected_questions(world, check, count, seed, stage):
-            losses.append(model.loss(memory, prompt(tok, ANSWER_PROMPT+q['question']), encoded_target(tok, q['answer'])))
+            active = oracle_record(memory, book, q) if read_scope == 'oracle' else memory
+            losses.append(model.loss(active, prompt(tok, ANSWER_PROMPT+q['question']), encoded_target(tok, q['answer'])))
     # Identical question, alternative new value, same addresses and prefix.
     update = world['checks'][2]
     if stage != 'direct' and after >= update['after']:
-        fork = world['counterfactual']
+        fork = counterfactual_question(world)
         episode = fork['episodes'][-1]
         changed = model.write(states[update['after']-2], source_ids(tok, episode), book.specifications(tok, episode))
+        if read_scope == 'oracle':
+            changed = oracle_record(changed, book, fork)
         losses.append(model.loss(changed, prompt(tok, ANSWER_PROMPT+fork['question']), encoded_target(tok, fork['answer'])))
     return torch.stack(losses).mean()
 
 
-def preflight(tok, rows, limit, full_context=False):
+def preflight(tok, rows, limit, full_context=False, direct_only=False):
     maxima = dict(source=0, address=0, answer=0, target=0, full_context=0)
     @lru_cache(maxsize=16384)
     def prefix_length(text):
@@ -94,6 +130,9 @@ def preflight(tok, rows, limit, full_context=False):
         checks = [(c, c['questions']+c['probes']) for c in world['checks']]
         checks.append((world['checks'][2], [world['counterfactual']]))
         for check, questions in checks:
+            if direct_only:
+                questions = [q for q in questions if q.get('query', {}).get('kind') == 'current'
+                             or 'episodes' in q]  # the counterfactual question
             text = '\n'.join(e['text'] for e in world['episodes'][:check['after']])
             for q in questions:
                 target = target_length(compact(q['answer']))
@@ -149,15 +188,18 @@ def generate_row(model, tok, memory, q, maximum, limit):
 @torch.no_grad()
 def validation_generation(model, tok, rows, args):
     records = []
+    oracle = getattr(args, 'read_scope', 'full') == 'oracle'
     for world in rows[:args.generation_worlds]:
         check = world['checks'][2]
-        states, _ = unroll(model, tok, world['episodes'][:check['after']])
+        states, book = unroll(model, tok, world['episodes'][:check['after']])
         memory = states[-1]
-        for q in selected_questions(world, check, 3, args.seed):
-            for condition in ('memory', 'null', 'shuffled'):
-                result = generate_row(model, tok, memory.control(condition, args.seed), q,
+        for q in selected_questions(world, check, 3, args.seed, 'oracle' if oracle else 'all'):
+            for condition in (('oracle', 'oracle_null', 'oracle_shuffled') if oracle else ('memory', 'null', 'shuffled')):
+                active = read_condition(memory, book, q, condition, args.seed)
+                result = generate_row(model, tok, active, q,
                                       args.max_new_tokens, args.max_length)
-                records.append(dict(world=world['id'], kind=q['kind'], condition=condition, **result))
+                records.append(dict(world=world['id'], kind=q['kind'], condition=condition,
+                                    read_records=len(active.keys), **result))
     return records
 
 
@@ -188,12 +230,14 @@ def summarize(records):
 
 
 def train(args):
+    read_scope = getattr(args, 'read_scope', 'full')
     rows, manifest = load(args.data, 'train')
     validation, _ = load(args.data, 'validation')
     validation = random.Random(args.seed).sample(validation, min(args.val_worlds, len(validation)))
     torch.manual_seed(args.seed)
     tok, cfg = tokenizer(), Config(reader_key=args.reader_key)
-    reports = {s: preflight(tok, worlds, args.max_length) for s, worlds in [('train', rows), ('validation', validation)]}
+    reports = {s: preflight(tok, worlds, args.max_length, direct_only=read_scope == 'oracle')
+               for s, worlds in [('train', rows), ('validation', validation)]}
     if args.generation_worlds and reports['validation']['target'] > args.max_new_tokens:
         raise ValueError('validation generation limit smaller than gold targets')
     args.output.mkdir(parents=True, exist_ok=False)
@@ -217,11 +261,12 @@ def train(args):
                     if (step-1) % len(rows) == 0:
                         rng.shuffle(order)
                     index = order[(step-1) % len(rows)]
-                    stage = curriculum(step-1, total)
+                    stage = 'oracle' if read_scope == 'oracle' else curriculum(step-1, total)
                     check_index = 0 if stage == 'direct' else (2 if stage == 'updates' else rng.randrange(4))
                     model.train()
                     optimizer.zero_grad(set_to_none=True)
-                    loss = objective(model, tok, rows[index], check_index, args.questions_per_state, args.seed+step, stage)
+                    loss = objective(model, tok, rows[index], check_index, args.questions_per_state,
+                                     args.seed+step, stage, read_scope)
                     if not torch.isfinite(loss):
                         raise ValueError('non-finite loss')
                     loss.backward()
@@ -235,7 +280,8 @@ def train(args):
                     model.eval()
                     with torch.no_grad():
                         # Fixed validation distribution across the entire curriculum.
-                        metrics = [objective(model, tok, w, i % 4, args.questions_per_state, args.seed).item()
+                        metrics = [objective(model, tok, w, i % 4, args.questions_per_state,
+                                             args.seed, read_scope=read_scope).item()
                                    for i, w in enumerate(validation)]
                         metric = sum(metrics)/len(metrics)
                         generated = validation_generation(model, tok, validation, args)
@@ -254,6 +300,10 @@ def train(args):
 
 
 def evaluate(args):
+    direct_only = getattr(args, 'question_set', 'all') == 'direct'
+    conditions = args.conditions.split(',')
+    if any(c.startswith('oracle') for c in conditions) and not direct_only:
+        raise ValueError('oracle conditions require --question-set direct')
     rows, manifest = load(args.data, args.split)
     rows = rows[:args.limit]
     cp = torch.load(args.checkpoint, map_location='cpu', weights_only=True)
@@ -265,7 +315,7 @@ def evaluate(args):
     config = dict(cp['metadata']['config'])
     config.setdefault('reader_key', 'address_content')
     cfg, tok = Config(**config), tokenizer()
-    report = preflight(tok, rows, args.max_length, 'full_context' in args.conditions.split(','))
+    report = preflight(tok, rows, args.max_length, 'full_context' in conditions, direct_only)
     if report['target'] > args.max_new_tokens:
         raise ValueError('generation limit smaller than gold targets')
     if 'full_context' in args.conditions.split(',') and report['full_context']+args.max_new_tokens > args.max_length:
@@ -280,21 +330,23 @@ def evaluate(args):
             def emit(world, label, condition, active, q):
                 result = generate_row(model, tok, active, q, args.max_new_tokens, args.max_length)
                 row = dict(world=world['id'], profile=world['profile'], stage=label,
-                           kind=q['kind'], condition=condition, **result)
+                           kind=q['kind'], condition=condition,
+                           read_records=len(active.keys) if active is not None else 0, **result)
                 records.append(row)
                 stream.write(compact(row)+'\n')
                 dump(args.output/'summary.json', summarize(records))
             for world in rows:
-                states, _ = unroll(model, tok, world['episodes'])
+                states, book = unroll(model, tok, world['episodes'])
                 for check in world['checks']:
                     memory = states[check['after']-1]
                     storage.append(dict(world=world['id'], stage=check['label'], facts=len(memory.keys),
                         value_bytes=memory.values.numel()*memory.values.element_size(),
                         address_bytes=memory.addresses.numel()*memory.addresses.element_size(),
                         logical_id_bytes=16*len(memory.keys)))
-                    for condition in args.conditions.split(','):
-                        active = memory.control(condition, args.seed) if condition in ('memory', 'null', 'shuffled') else None
-                        for q in selected_questions(world, check, args.questions_per_state, args.seed):
+                    for condition in conditions:
+                        for q in selected_questions(world, check, args.questions_per_state, args.seed,
+                                                    'direct' if direct_only else 'all'):
+                            active = read_condition(memory, book, q, condition, args.seed)
                             if condition == 'full_context':
                                 source = '\n'.join(e['text'] for e in world['episodes'][:check['after']])
                                 text = source+'\n\n'+ANSWER_PROMPT.replace('from memory only', 'from the text above')+q['question']
@@ -310,9 +362,14 @@ def evaluate(args):
                                 stream.write(compact(row)+'\n')
                             else:
                                 emit(world, check['label'], condition, active, q)
-                fork = world['counterfactual']
-                changed, _ = unroll(model, tok, fork['episodes'])
-                emit(world, 'counterfactual', 'memory', changed[-1], {**fork, 'kind': 'counterfactual'})
+                fork = counterfactual_question(world)
+                changed, fork_book = unroll(model, tok, fork['episodes'])
+                # The same paired alternative is reported for all requested memory controls.
+                for condition in conditions:
+                    if condition in ('no_source', 'full_context'):
+                        continue
+                    active = read_condition(changed[-1], fork_book, fork, condition, args.seed)
+                    emit(world, 'counterfactual', condition, active, fork)
                 print(compact({'world': world['id'], 'predictions': len(records)}), flush=True)
         dump(args.output/'summary.json', summarize(records))
         dump(args.output/'storage.json', {'states': storage, 'note': 'Live tensors plus logical int64 IDs; Python container/tokenizer/model overhead excluded. No episode archive.'})
@@ -334,6 +391,8 @@ def main():
         p.add_argument('--questions-per-state', type=int, default=3)
         p.add_argument('--max-new-tokens', type=int, default=512)
         if command == 'train':
+            p.add_argument('--read-scope', choices=['full', 'oracle'], default='full',
+                           help='oracle: direct QA only, with one gold-addressed record per read')
             p.add_argument('--reader-key', choices=['address', 'address_content'], default='address')
             p.add_argument('--epochs', type=int, default=4)
             p.add_argument('--steps', type=int)
@@ -344,7 +403,8 @@ def main():
             p.add_argument('--dry-run', action='store_true')
         else:
             p.add_argument('--checkpoint', type=Path, required=True)
-            p.add_argument('--split', choices=['validation', 'test'], default='validation')
+            p.add_argument('--split', choices=['train', 'validation', 'test'], default='validation')
+            p.add_argument('--question-set', choices=['all', 'direct'], default='all')
             p.add_argument('--limit', type=int, default=4)
             p.add_argument('--conditions', default='memory,null,shuffled,no_source,full_context')
     args = parser.parse_args()
@@ -358,8 +418,11 @@ def main():
         parser.error('lr must be positive')
     if args.command == 'evaluate':
         conditions = args.conditions.split(',')
-        if len(set(conditions)) != len(conditions) or not set(conditions) <= {'memory', 'null', 'shuffled', 'no_source', 'full_context'}:
+        if len(set(conditions)) != len(conditions) or not set(conditions) <= {
+                'memory', 'null', 'shuffled', 'no_source', 'full_context', 'oracle', 'oracle_null', 'oracle_shuffled'}:
             parser.error('invalid/duplicate conditions')
+        if any(c.startswith('oracle') for c in conditions) and args.question_set != 'direct':
+            parser.error('oracle conditions require --question-set direct')
     (train if args.command == 'train' else evaluate)(args)
 
 

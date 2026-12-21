@@ -113,3 +113,103 @@ For final evaluation after fixing settings, replace `--split validation` with
 Test is not used for training or checkpoint selection. For a larger run, create
 a new dataset with more worlds and record the protocol/budget in advance.
 Do not mix this implementation's metrics with the previous recurrent-memory experiment.
+
+## 7. Diagnose writing/reading with one correct record
+
+Use this after the full-bank runs fail to demonstrate content-dependent answers.
+No dataset regeneration or model change is needed. This is an **oracle diagnostic**:
+the evaluator uses the annotated subject/relation to select one existing record.
+It never supplies the target value, source text, or support episode to the reader.
+Only direct current-fact questions and before/after/untouched probes are eligible;
+group and inverse questions are deliberately excluded.
+
+### 7.1 Evaluate the existing address-key checkpoint on validation
+
+```bash
+.venv/bin/python -u experiments/semantic-memory-search/run.py evaluate \
+  --data runs/semantic-memory-search/stage-a/diagnostic-data \
+  --checkpoint runs/semantic-memory-search/stage-a/diagnostic-train-address-key/best.pt \
+  --output runs/semantic-memory-search/stage-a/oracle-diagnostic-validation \
+  --device cuda --split validation --limit 4 --question-set direct \
+  --questions-per-state 0 --max-new-tokens 64 \
+  --conditions memory,null,shuffled,oracle,oracle_null,oracle_shuffled
+```
+
+This evaluates exactly the same direct questions with full-bank and single-record
+reads. `oracle` preserves the writer's value. `oracle_null` zeroes it but keeps the
+correct address. `oracle_shuffled` permutes values within each relation in the
+**whole bank before selecting** the correct address; shuffling after selecting one
+record would do nothing. Some donors may have an identical value; this control
+is not guaranteed to change every answer. Paired alternative writes are scored
+for every requested memory condition, including oracle controls.
+
+`predictions.jsonl` includes `read_records`: one for oracle conditions, the full
+record count for ordinary memory conditions. `summary.json` reports each condition
+separately. A gain under oracle selection implicates addressing/interference among
+records. Failure under oracle selection does not alone prove that the writer lost
+the value: a full-bank-trained reader may fail with this changed input distribution.
+For a single record, softmax assigns weight 1; whether the key includes content
+therefore does not affect that read. This is not a test of learned retrieval.
+
+### 7.2 Check free answers on training worlds
+
+```bash
+.venv/bin/python -u experiments/semantic-memory-search/run.py evaluate \
+  --data runs/semantic-memory-search/stage-a/diagnostic-data \
+  --checkpoint runs/semantic-memory-search/stage-a/diagnostic-train-address-key/best.pt \
+  --output runs/semantic-memory-search/stage-a/oracle-diagnostic-train \
+  --device cuda --split train --limit 4 --question-set direct \
+  --questions-per-state 0 --max-new-tokens 64 \
+  --conditions memory,null,shuffled,oracle,oracle_null,oracle_shuffled
+```
+
+These are in-sample diagnostics, not generalization results. They distinguish low
+teacher-forced training CE from correct free-generation answers on familiar worlds.
+The two commands above do not train or modify the checkpoint. Do not use test for
+this diagnosis. To inspect the previous content-key model, change only the checkpoint
+path to `diagnostic-train/best.pt` and use fresh output directories; its key mode is
+restored automatically.
+
+### 7.3 If necessary, train a separate oracle reader/writer experiment
+
+```bash
+.venv/bin/python -u experiments/semantic-memory-search/run.py train \
+  --data runs/semantic-memory-search/stage-a/diagnostic-data \
+  --output runs/semantic-memory-search/stage-a/oracle-train \
+  --reader-key address --read-scope oracle \
+  --device cuda --steps 300 --val-every 50 --val-worlds 8 \
+  --generation-worlds 2 --questions-per-state 3 --max-new-tokens 64 \
+  --lr 1e-4 --seed 42
+```
+
+This starts the interfaces **from scratch**, not from the failed checkpoint.
+The shared frozen Qwen still encodes each full message. All facts are written to
+their usual gold addresses; only the answering read is restricted to the correct
+record. Answer loss still trains the writer and value-reading path. Address-based
+selection is supplied, so this run does not train or validate a search mechanism.
+
+Unlike the ordinary curriculum, `--read-scope oracle` uses direct QA throughout
+and samples all four state checkpoints from the start. When the updated checkpoint
+is selected, it also supervises the previous checkpoint; eligible prefixes include
+the counterfactual write. Validation CE and generation use the same oracle read
+scope, with `oracle`, `oracle_null`, and `oracle_shuffled` reported separately.
+The read scope is recorded in checkpoint/run metadata. Three hundred steps is a
+small diagnostic budget, not a promise of convergence or a matched comparison to
+the earlier 1,000-step runs. GPU training is not automatically started by tests.
+
+### 7.4 Evaluate the separately trained oracle checkpoint
+
+```bash
+.venv/bin/python -u experiments/semantic-memory-search/run.py evaluate \
+  --data runs/semantic-memory-search/stage-a/diagnostic-data \
+  --checkpoint runs/semantic-memory-search/stage-a/oracle-train/best.pt \
+  --output runs/semantic-memory-search/stage-a/oracle-trained-validation \
+  --device cuda --split validation --limit 4 --question-set direct \
+  --questions-per-state 0 --max-new-tokens 64 \
+  --conditions oracle,oracle_null,oracle_shuffled,no_source
+```
+
+Repeat with `--split train` and a fresh output directory to inspect in-sample
+answers. Require correct direct values, updates, and an advantage over oracle
+null/shuffled controls before claiming the value channel works. Even success
+here does not establish full-bank retrieval, group reasoning, or inverse lookup.

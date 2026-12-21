@@ -25,6 +25,7 @@ ANSWER_PROMPT = ('Answer from memory only. Return one JSON value: a string for a
 class Config:
     heads: int = 8
     layers: tuple = (0, 1, 2, 3)
+    reader_key: str = 'address'
 
 
 @dataclass(frozen=True)
@@ -94,9 +95,13 @@ class Writer(nn.Module):
 class Reader(nn.Module):
     def __init__(self, hidden, cfg):
         super().__init__()
+        self.reader_key = cfg.reader_key
         self.norm = nn.LayerNorm(hidden)
         self.key_address = nn.Linear(hidden, hidden, bias=False)
         self.key_content = nn.Linear(hidden, hidden, bias=False)
+        # Keep initialization order identical between arms. The unused projection
+        # is frozen and excluded from optimizer/checkpoint trainable weights.
+        self.key_content.requires_grad_(cfg.reader_key == 'address_content')
         self.value_address = nn.Linear(hidden, hidden, bias=False)
         self.value_content = nn.Linear(hidden, hidden, bias=False)
         self.attention = nn.MultiheadAttention(hidden, cfg.heads, batch_first=True)
@@ -106,7 +111,9 @@ class Reader(nn.Module):
         if not memory.keys:
             return torch.zeros_like(hidden)
         a, v = self.norm(memory.addresses.float()), self.norm(memory.values.float())
-        keys = self.key_address(a) + self.key_content(v)
+        keys = self.key_address(a)
+        if self.reader_key == 'address_content':
+            keys = keys + self.key_content(v)
         # Include entity identity in the read payload for inverse/list questions.
         values = self.value_address(a) + self.value_content(v)
         read, _ = self.attention(self.norm(hidden.float()), keys, values, need_weights=False)
@@ -117,6 +124,8 @@ class System(nn.Module):
     def __init__(self, base, cfg):
         super().__init__()
         hidden = base.config.hidden_size
+        if cfg.reader_key not in ('address', 'address_content'):
+            raise ValueError('invalid reader key mode')
         if cfg.heads < 1 or hidden % cfg.heads:
             raise ValueError('heads must divide hidden_size')
         if not cfg.layers or len(set(cfg.layers)) != len(cfg.layers) or any(

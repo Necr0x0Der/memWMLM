@@ -23,12 +23,12 @@ class Tokenizer:
         return [1]+self(messages[0]['content'])['input_ids']+[3]
 
 
-def tiny():
+def tiny(reader_key='address'):
     torch.manual_seed(7)
     base = Qwen3ForCausalLM(Qwen3Config(vocab_size=64, hidden_size=32, intermediate_size=48,
         num_hidden_layers=2, num_attention_heads=4, num_key_value_heads=2, head_dim=8,
         bos_token_id=1, eos_token_id=2, pad_token_id=0))
-    return System(base, Config(heads=4, layers=(0, 1)))
+    return System(base, Config(heads=4, layers=(0, 1), reader_key=reader_key))
 
 
 def test_selective_replace_and_snapshot_gradients():
@@ -49,7 +49,9 @@ def test_selective_replace_and_snapshot_gradients():
         loss.backward()
         assert first.values.grad is not None and first.values.grad.abs().sum() > 0
         assert model.writer.attention.in_proj_weight.grad.abs().sum() > 0
-        assert model.readers['0'].key_content.weight.grad.abs().sum() > 0
+        assert model.readers['0'].key_address.weight.grad.abs().sum() > 0
+        assert model.readers['0'].value_content.weight.grad.abs().sum() > 0
+        assert model.readers['0'].key_content.weight.grad is None
         assert model.readers['0'].value_address.weight.grad.abs().sum() > 0
         assert all(p.grad is None for p in model.base.parameters())
         assert model._active is None
@@ -247,13 +249,13 @@ def test_train_evaluate_pipeline_and_checkpoint_format(tmp_path, monkeypatch):
     monkeypatch.setattr(run, 'tokenizer', lambda: tok)
     monkeypatch.setattr(run, 'load', lambda *args: ([copy.deepcopy(world)], {'schema': 'software-test'}))
     def factory(device, cfg):
-        model = tiny()
+        model = tiny(cfg.reader_key)
         model.generate = lambda memory, prefix, maximum, eos: ([12, 2], True)
         return model
     monkeypatch.setattr(run, 'load_system', factory)
     args = SimpleNamespace(data=tmp_path/'data', output=tmp_path/'train', device='cpu', seed=42,
         val_worlds=1, max_length=4096, max_new_tokens=32, generation_worlds=1, dry_run=False,
-        steps=2, epochs=1, lr=.001, questions_per_state=3, val_every=2)
+        steps=2, epochs=1, lr=.001, questions_per_state=3, val_every=2, reader_key='address')
     run.train(args)
     assert (args.output/'completed.json').exists()
     cp = torch.load(args.output/'last.pt', weights_only=True)
@@ -268,8 +270,52 @@ def test_train_evaluate_pipeline_and_checkpoint_format(tmp_path, monkeypatch):
     assert {r['condition'] for r in rows} == set(ev.conditions.split(','))
     assert any(r['kind'] == 'counterfactual' for r in rows)
     assert 'list_recall' in json.loads((ev.output/'summary.json').read_text())['memory/inverse_lives_in']
+    legacy = tiny('address_content')
+    try:
+        legacy_cp = copy.deepcopy(cp)
+        legacy_cp['metadata']['config'].pop('reader_key')
+        legacy_cp['weights'] = legacy.weights()
+        torch.save(legacy_cp, tmp_path/'legacy-stage-a.pt')
+    finally:
+        legacy.close()
+    ev.checkpoint = tmp_path/'legacy-stage-a.pt'
+    ev.output = tmp_path/'legacy-eval'
+    run.evaluate(ev)
+    assert json.loads((ev.output/'run.json').read_text())['config']['reader_key'] == 'address_content'
     cp['format'] = 'recurrent-semantic-memory-1'
     torch.save(cp, tmp_path/'old.pt')
     ev.checkpoint = tmp_path/'old.pt'
     with pytest.raises(ValueError, match='incompatible checkpoint'):
         run.evaluate(ev)
+
+
+@pytest.mark.parametrize('mode', ['address', 'address_content'])
+def test_key_mode_separates_selection_from_read_payload(mode):
+    model = tiny(mode)
+    try:
+        reader = model.readers['0']
+        addresses = torch.randn(1, 3, 32)
+        contents = torch.randn(1, 3, 32)
+        memory = Memory(((0, 0), (1, 0), (2, 0)), addresses, contents)
+        changed = Memory(memory.keys, addresses, torch.randn_like(contents))
+        hidden = torch.randn(1, 2, 32)
+        seen = []
+        hook = reader.attention.register_forward_pre_hook(
+            lambda module, args: seen.append((args[1].detach().clone(), args[2].detach().clone())))
+        try:
+            first = reader(hidden, memory)
+            second = reader(hidden, changed)
+        finally:
+            hook.remove()
+        assert torch.equal(seen[0][0], seen[1][0]) == (mode == 'address')
+        assert not torch.equal(seen[0][1], seen[1][1])
+        assert not torch.allclose(first, second)
+        (first.square().sum() + second.square().sum()).backward()
+        assert reader.value_content.weight.grad.abs().sum() > 0
+        if mode == 'address_content':
+            assert reader.key_content.weight.grad.abs().sum() > 0
+        else:
+            assert reader.key_content.weight.grad is None
+        assert ('readers.0.key_content.weight' in model.weights()) == (mode == 'address_content')
+    finally:
+        model.close()

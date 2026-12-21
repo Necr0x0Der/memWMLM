@@ -58,9 +58,12 @@ Memory resets between independent worlds, but persists across a world's messages
 ## Reading
 
 Trainable gated cross-attention modules run after Qwen blocks 0–3. Their queries
-come from question and generated-answer token states. Keys depend on both the
-address and value vector. Read payloads also contain both components: inverse
-questions need the identity of the entity that owns a value.
+come from question and generated-answer token states. By default, keys depend only on the address (`--reader-key address`). The
+original arm is available as `--reader-key address_content`, where keys also
+depend on the value vector. Read payloads contain both address and content in
+both arms, so the reader can return entity identities as well as property values.
+Address-only keys do not provide direct content-based selection for inverse
+questions; those questions remain in the comparison to measure that tradeoff.
 
 The reader sees all live records. It receives no gold answer address, supporting
 fact list, generator operations, or original messages. Multiple records can be
@@ -153,3 +156,22 @@ Qwen3-1.7B training/evaluation has not run, and there are no quality results.
 The next step is the GPU smoke test in RUNBOOK with a fresh output directory.
 Data and preflight directories already exist in the original working copy;
 they need not be recreated there. These ignored artifacts are not included in Git.
+
+## Address-only key comparison
+
+The new training default is `--reader-key address`. Only key construction changes;
+the writer, payload, data, curriculum, model, and scoring stay the same. The unused
+content-key projection is frozen and excluded from optimization and saved trainable
+weights. It is still initialized in both arms to preserve the initialization order
+of shared parameters. Thus active parameter counts differ and are reported.
+
+Use the existing diagnostic dataset, seed 42, 1,000 steps, and the same validation
+settings for the first comparison. Train from scratch in a new output directory.
+Increasing the step budget simultaneously would confound this comparison and also
+move the curriculum boundaries, which depend on total steps. More steps should
+follow evidence of useful direct reads and update retention on validation, not CE alone.
+
+The checkpoint configuration records `reader_key`. Original Stage-A checkpoints
+without that field are evaluated as `address_content`; their behavior is preserved.
+For fixed query states, changing content cannot change address-only keys. Content
+can still affect later query states through earlier memory reads.

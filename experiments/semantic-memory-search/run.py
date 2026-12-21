@@ -192,7 +192,7 @@ def train(args):
     validation, _ = load(args.data, 'validation')
     validation = random.Random(args.seed).sample(validation, min(args.val_worlds, len(validation)))
     torch.manual_seed(args.seed)
-    tok, cfg = tokenizer(), Config()
+    tok, cfg = tokenizer(), Config(reader_key=args.reader_key)
     reports = {s: preflight(tok, worlds, args.max_length) for s, worlds in [('train', rows), ('validation', validation)]}
     if args.generation_worlds and reports['validation']['target'] > args.max_new_tokens:
         raise ValueError('validation generation limit smaller than gold targets')
@@ -261,7 +261,10 @@ def evaluate(args):
         raise ValueError('incompatible checkpoint; old recurrent checkpoints cannot be used')
     if cp['metadata']['data'] != manifest:
         raise ValueError('dataset manifest differs from training')
-    cfg, tok = Config(**cp['metadata']['config']), tokenizer()
+    # Original Stage-A checkpoints predate the switch and used content in keys.
+    config = dict(cp['metadata']['config'])
+    config.setdefault('reader_key', 'address_content')
+    cfg, tok = Config(**config), tokenizer()
     report = preflight(tok, rows, args.max_length, 'full_context' in args.conditions.split(','))
     if report['target'] > args.max_new_tokens:
         raise ValueError('generation limit smaller than gold targets')
@@ -331,6 +334,7 @@ def main():
         p.add_argument('--questions-per-state', type=int, default=3)
         p.add_argument('--max-new-tokens', type=int, default=512)
         if command == 'train':
+            p.add_argument('--reader-key', choices=['address', 'address_content'], default='address')
             p.add_argument('--epochs', type=int, default=4)
             p.add_argument('--steps', type=int)
             p.add_argument('--lr', type=float, default=1e-4)

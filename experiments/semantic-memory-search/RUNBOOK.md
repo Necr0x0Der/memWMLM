@@ -36,7 +36,7 @@ containing exactly the generator's four files; do not use it on saved runs.
 ```bash
 .venv/bin/python experiments/semantic-memory-search/run.py train \
   --data runs/semantic-memory-search/stage-a/diagnostic-data \
-  --output runs/semantic-memory-search/stage-a/preflight \
+  --output runs/semantic-memory-search/stage-a/preflight-address-key \
   --dry-run --val-worlds 16
 ```
 
@@ -53,7 +53,7 @@ Select an available GPU through `CUDA_VISIBLE_DEVICES` in your environment.
 ```bash
 .venv/bin/python -u experiments/semantic-memory-search/run.py train \
   --data runs/semantic-memory-search/stage-a/diagnostic-data \
-  --output runs/semantic-memory-search/stage-a/smoke \
+  --output runs/semantic-memory-search/stage-a/smoke-address-key \
   --device cuda --steps 6 --val-every 3 --val-worlds 2 \
   --generation-worlds 1 --questions-per-state 3 --seed 42
 ```
@@ -67,10 +67,17 @@ Check finite loss/gradients and the creation of `best.pt`, `last.pt`,
 ```bash
 .venv/bin/python -u experiments/semantic-memory-search/run.py train \
   --data runs/semantic-memory-search/stage-a/diagnostic-data \
-  --output runs/semantic-memory-search/stage-a/diagnostic-train \
-  --device cuda --steps 1000 --val-every 100 --val-worlds 8 \
+  --output runs/semantic-memory-search/stage-a/diagnostic-train-address-key \
+  --reader-key address --device cuda --steps 1000 --val-every 100 --val-worlds 8 \
   --generation-worlds 2 --questions-per-state 3 --lr 1e-4 --seed 42
 ```
+
+This run tests address-only reader keys against the earlier content-key run.
+Reuse the same dataset; do not regenerate it. Keep 1,000 steps, seed 42, and the
+same validation settings for the first comparison. This is a fresh training run,
+not a continuation of the previous checkpoint. To reproduce the original key
+construction, use `--reader-key address_content` and another fresh output path.
+Evaluation reads the mode from the checkpoint, including legacy content-key checkpoints.
 
 This is an initial diagnostic budget, not a convergence guarantee. Do not
 continue a long run merely because CE decreases: inspect free answers,
@@ -85,8 +92,8 @@ contents. Optimizer-state resume is not implemented; every run starts training a
 ```bash
 .venv/bin/python -u experiments/semantic-memory-search/run.py evaluate \
   --data runs/semantic-memory-search/stage-a/diagnostic-data \
-  --checkpoint runs/semantic-memory-search/stage-a/diagnostic-train/best.pt \
-  --output runs/semantic-memory-search/stage-a/diagnostic-validation \
+  --checkpoint runs/semantic-memory-search/stage-a/diagnostic-train-address-key/best.pt \
+  --output runs/semantic-memory-search/stage-a/diagnostic-validation-address-key \
   --device cuda --split validation --limit 4 --questions-per-state 0 \
   --conditions memory,null,shuffled,no_source,full_context
 ```

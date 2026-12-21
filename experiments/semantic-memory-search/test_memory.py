@@ -395,3 +395,53 @@ def test_oracle_ignores_keys_but_trains_writer_through_value():
                                    torch.zeros_like(reader.key_content.weight), atol=1e-8, rtol=0)
     finally:
         model.close()
+
+
+def test_training_modes_never_toggle_frozen_backbone(monkeypatch):
+    model = tiny()
+    try:
+        def forbidden(*args, **kwargs):
+            raise AssertionError('frozen backbone mode switch would trigger Hub kernels')
+        monkeypatch.setattr(model.base, 'train', forbidden)
+        for mode in (False, True, True, False, True):
+            assert model.train(mode) is model
+            assert model.training is mode
+            assert all(m.training is mode for m in model.writer.modules())
+            assert all(m.training is mode for m in model.readers.modules())
+            assert all(not m.training for m in model.base.modules())
+        model.eval()
+        assert not model.training
+        with pytest.raises(ValueError, match='boolean'):
+            model.train('train')
+        model.train()
+        memory = model.write(model.initial(), [5, 6, 7], [((0, 0), [8])])
+        model.loss(memory, [1, 7], [12, 2]).backward()
+        assert model.writer.attention.in_proj_weight.grad.abs().sum() > 0
+        assert all(p.grad is None for p in model.base.parameters())
+    finally:
+        model.close()
+
+
+def test_loader_disables_optional_hub_kernels(monkeypatch):
+    import transformers
+    from memory_model import load_system, MODEL, REVISION
+    fixture = tiny()
+    base = fixture.base
+    fixture.close()
+    observed = {}
+    def fake_load(name, **kwargs):
+        observed.update(name=name, **kwargs)
+        return base
+    monkeypatch.setattr(transformers.AutoModelForCausalLM, 'from_pretrained', fake_load)
+    model = load_system('cpu', Config(heads=4, layers=(0, 1)))
+    try:
+        assert observed['name'] == MODEL
+        assert observed['revision'] == REVISION
+        assert observed['local_files_only'] is True
+        assert observed['attn_implementation'] == 'sdpa'
+        if hasattr(transformers.PreTrainedModel, 'set_use_kernels'):
+            assert observed['use_kernels'] is False
+        else:
+            assert 'use_kernels' not in observed
+    finally:
+        model.close()

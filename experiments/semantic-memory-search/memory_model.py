@@ -148,8 +148,16 @@ class System(nn.Module):
         return self.base.get_input_embeddings().weight.device
 
     def train(self, mode=True):
-        super().train(mode)
-        self.base.eval()
+        if not isinstance(mode, bool):
+            raise ValueError('training mode is expected to be boolean')
+        # nn.Module.train() recursively calls base.train(True) before base.eval().
+        # Apart from being unnecessary for a frozen backbone, that transition can
+        # trigger Transformers Hub-kernel downloads. Only change interface modes.
+        self.training = mode
+        self.writer.train(mode)
+        self.readers.train(mode)
+        if self.base.training:
+            self.base.eval()
         return self
 
     def initial(self):
@@ -251,8 +259,12 @@ def load_system(device, cfg):
     # dtype is supported by Transformers 5; retain compatibility with repo's 4.x minimum.
     import transformers
     dtype_key = 'dtype' if int(transformers.__version__.split('.')[0]) >= 5 else 'torch_dtype'
+    # local_files_only covers model files, not necessarily optional Hub kernels.
+    # Older Transformers versions do not accept this loader argument.
+    kernel_options = {'use_kernels': False} if hasattr(transformers.PreTrainedModel, 'set_use_kernels') else {}
     base = AutoModelForCausalLM.from_pretrained(MODEL, revision=REVISION, local_files_only=True,
-        attn_implementation='sdpa', **{dtype_key: torch.bfloat16 if device.startswith('cuda') else torch.float32})
+        attn_implementation='sdpa', **kernel_options,
+        **{dtype_key: torch.bfloat16 if device.startswith('cuda') else torch.float32})
     return System(base.to(device), cfg)
 
 

@@ -213,3 +213,22 @@ Repeat with `--split train` and a fresh output directory to inspect in-sample
 answers. Require correct direct values, updates, and an advantage over oracle
 null/shuffled controls before claiming the value channel works. Even success
 here does not establish full-bank retrieval, group reasoning, or inverse lookup.
+
+## 8. Troubleshooting: HTTP 429 while switching to training
+
+If the traceback reaches `model.train()`, `kernels_mode`, and a Hub URL such as
+`kernels-community/rotary`, an optional kernel request has hit the Hub rate limit.
+This is separate from loading the cached Qwen weights. Depending on the installed
+Transformers version, switching model modes can trigger kernel loading.
+
+The loader explicitly disables optional Hub kernels where that API is available.
+`System.train()` switches only the writer and readers; the frozen Qwen stays in
+evaluation mode. Gradients through the answer network to the memory interfaces
+remain enabled. This fixes an unnecessary mode transition, not the previously
+observed answer-quality problems.
+
+Update the code before retrying. Keep the failed run for inspection and choose a
+fresh `--output` directory. Training starts from scratch: this runner does not
+resume optimizer state. For a 10,000-step run, use `--steps 10000`; the ordinary
+full-memory curriculum then allocates 2,000 steps to each of its first two phases
+and 6,000 to the mixed phase. This budget does not guarantee convergence.

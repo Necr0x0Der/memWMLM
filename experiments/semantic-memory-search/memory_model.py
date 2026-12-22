@@ -26,6 +26,8 @@ class Config:
     heads: int = 8
     layers: tuple = (0, 1, 2, 3)
     reader_key: str = 'address'
+    reader_value: str = 'sum'
+    address_loss_weight: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -101,6 +103,7 @@ class Reader(nn.Module):
     def __init__(self, hidden, cfg):
         super().__init__()
         self.reader_key = cfg.reader_key
+        self.reader_value = cfg.reader_value
         self.norm = nn.LayerNorm(hidden)
         self.key_address = nn.Linear(hidden, hidden, bias=False)
         self.key_content = nn.Linear(hidden, hidden, bias=False)
@@ -109,6 +112,10 @@ class Reader(nn.Module):
         self.key_content.requires_grad_(cfg.reader_key == 'address_content')
         self.value_address = nn.Linear(hidden, hidden, bias=False)
         self.value_content = nn.Linear(hidden, hidden, bias=False)
+        if cfg.reader_value == 'concat_mlp':
+            self.value_address.requires_grad_(False)
+            self.value_content.requires_grad_(False)
+            self.value_mlp = nn.Sequential(nn.Linear(2*hidden, hidden), nn.GELU(), nn.Linear(hidden, hidden))
         self.attention = nn.MultiheadAttention(hidden, cfg.heads, batch_first=True)
         self.gate = nn.Parameter(torch.tensor(-2.0))
 
@@ -120,15 +127,30 @@ class Reader(nn.Module):
         if self.reader_key == 'address_content':
             keys = keys + self.key_content(v)
         # Include entity identity in the read payload for inverse/list questions.
-        values = self.value_address(a) + self.value_content(v)
+        values = (self.value_mlp(torch.cat((a, v), dim=-1)) if self.reader_value == 'concat_mlp'
+                  else self.value_address(a) + self.value_content(v))
         read, _ = self.attention(self.norm(hidden.float()), keys, values, need_weights=False)
         return (read * torch.sigmoid(self.gate)).to(hidden.dtype)
+
+
+    def address_loss(self, hidden, memory, index):
+        """Supervise mean head attention at the last prompt position only."""
+        a = self.norm(memory.addresses.float())
+        keys = self.key_address(a)
+        if self.reader_key == 'address_content':
+            keys = keys + self.key_content(self.norm(memory.values.float()))
+        # Same Q/K and attention distribution as forward; values do not affect weights.
+        _, weights = self.attention(self.norm(hidden.float()), keys, keys,
+                                   need_weights=True, average_attn_weights=True)
+        return -weights[0, 0, index].clamp_min(1e-8).log()
 
 
 class System(nn.Module):
     def __init__(self, base, cfg):
         super().__init__()
         hidden = base.config.hidden_size
+        if cfg.reader_value not in ('sum', 'concat_mlp') or not 0 <= cfg.address_loss_weight < float('inf'):
+            raise ValueError('invalid reader value mode or address loss weight')
         if cfg.reader_key not in ('address', 'address_content'):
             raise ValueError('invalid reader key mode')
         if cfg.heads < 1 or hidden % cfg.heads:
@@ -141,6 +163,7 @@ class System(nn.Module):
         self.writer = Writer(hidden, cfg).to(self.device)
         self.readers = nn.ModuleDict({str(i): Reader(hidden, cfg) for i in cfg.layers}).to(self.device)
         self._active = None
+        self._address_supervision = None
         self._handles = [base.model.layers[i].register_forward_hook(self._hook(i)) for i in cfg.layers]
 
     @property
@@ -169,7 +192,11 @@ class System(nn.Module):
             if self._active is None:
                 return output
             hidden = output[0] if isinstance(output, tuple) else output
-            hidden = hidden + self.readers[str(index)](hidden, self._active)
+            reader = self.readers[str(index)]
+            if self._address_supervision is not None:
+                position, target, losses = self._address_supervision
+                losses.append(reader.address_loss(hidden[:, position:position+1], self._active, target))
+            hidden = hidden + reader(hidden, self._active)
             return (hidden, *output[1:]) if isinstance(output, tuple) else hidden
         return apply
 
@@ -208,16 +235,23 @@ class System(nn.Module):
         values = self.writer(source, addresses)
         return memory.replace(keys, addresses, values)
 
-    def loss(self, memory, prefix, target):
+    def loss(self, memory, prefix, target, address_key=None, return_parts=False):
         if not prefix or not target:
             raise ValueError('empty prefix/target')
         ids = torch.tensor([prefix+target], device=self.device)
         def application(values):
             active = Memory(memory.keys, memory.addresses, values)
-            with self.reading(active):
-                hidden = self.base.model(input_ids=ids, use_cache=False).last_hidden_state
-            return hidden[:, len(prefix)-1:-1]
-        h = checkpoint(application, memory.values, use_reentrant=False) if torch.is_grad_enabled() else application(memory.values)
+            auxiliary = []
+            if address_key is not None:
+                self._address_supervision = (len(prefix)-1, active.keys.index(address_key), auxiliary)
+            try:
+                with self.reading(active):
+                    hidden = self.base.model(input_ids=ids, use_cache=False).last_hidden_state
+            finally:
+                self._address_supervision = None
+            address_ce = torch.stack(auxiliary).mean() if auxiliary else values.new_zeros(())
+            return hidden[:, len(prefix)-1:-1], address_ce
+        h, address_ce = checkpoint(application, memory.values, use_reentrant=False) if torch.is_grad_enabled() else application(memory.values)
         targets = ids[0, len(prefix):]
         def chunk_loss(states, labels):
             return F.cross_entropy(self.base.lm_head(states).float(), labels, reduction='sum')
@@ -226,7 +260,8 @@ class System(nn.Module):
             args = (h[0, start:start+64], targets[start:start+64])
             loss = loss + (checkpoint(chunk_loss, *args, use_reentrant=False)
                            if torch.is_grad_enabled() else chunk_loss(*args))
-        return loss/len(targets)
+        answer_ce = loss/len(targets)
+        return (answer_ce, address_ce) if return_parts else answer_ce
 
     @torch.no_grad()
     def generate(self, memory, prefix, max_new_tokens, eos):

@@ -204,3 +204,14 @@ address-only selection, gradient isolation of the selected record, whole-bank
 shuffling before selection, unchanged single-record output under key changes,
 and the tiny-model oracle train/evaluate pipeline. No GPU diagnostic or training
 run was started by this code change.
+
+## Optional nonlinear payload and addressing supervision
+
+The default additive reader is preserved for old experiments. The optional
+`--reader-value concat_mlp` builds read payloads from concatenated normalized
+address/value vectors through a nonlinear MLP. `--address-loss-weight` adds
+supervision of the actual reader attention distribution on direct current-fact
+questions, at the last prompt position only. It never selects the answer record
+for inference. See RUNBOOK section 9 for the combined 1,000-step experiment,
+coefficient, metrics, controls, and limitations. These changes have not yet
+established improved Qwen answer quality.

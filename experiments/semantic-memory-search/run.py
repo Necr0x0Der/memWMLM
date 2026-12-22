@@ -86,7 +86,7 @@ def curriculum(step, total):
     return 'direct' if fraction < .2 else ('updates' if fraction < .4 else 'all')
 
 
-def objective(model, tok, world, check_index, count, seed, stage='all', read_scope='full'):
+def objective(model, tok, world, check_index, count, seed, stage='all', read_scope='full', return_parts=False):
     if read_scope == 'oracle':
         stage = 'oracle'
     chosen = [check_index]
@@ -95,13 +95,23 @@ def objective(model, tok, world, check_index, count, seed, stage='all', read_sco
         chosen.insert(0, 1)
     after = max(world['checks'][i]['after'] for i in chosen)
     states, book = unroll(model, tok, world['episodes'][:after])
-    losses = []
+    losses, address_losses = [], []
+    def add_question(memory, q):
+        query = q.get('query', {})
+        key = None
+        if return_parts and model.cfg.address_loss_weight and read_scope == 'full' and query.get('kind') == 'current':
+            key = (book.entities[query['subject']], book.relations[query['relation']])
+        ce, ace = model.loss(memory, prompt(tok, ANSWER_PROMPT+q['question']),
+                             encoded_target(tok, q['answer']), address_key=key, return_parts=True)
+        losses.append(ce)
+        if key is not None:
+            address_losses.append(ace)
     for index in chosen:
         check = world['checks'][index]
         memory = states[check['after']-1]
         for q in selected_questions(world, check, count, seed, stage):
             active = oracle_record(memory, book, q) if read_scope == 'oracle' else memory
-            losses.append(model.loss(active, prompt(tok, ANSWER_PROMPT+q['question']), encoded_target(tok, q['answer'])))
+            add_question(active, q)
     # Identical question, alternative new value, same addresses and prefix.
     update = world['checks'][2]
     if stage != 'direct' and after >= update['after']:
@@ -110,8 +120,10 @@ def objective(model, tok, world, check_index, count, seed, stage='all', read_sco
         changed = model.write(states[update['after']-2], source_ids(tok, episode), book.specifications(tok, episode))
         if read_scope == 'oracle':
             changed = oracle_record(changed, book, fork)
-        losses.append(model.loss(changed, prompt(tok, ANSWER_PROMPT+fork['question']), encoded_target(tok, fork['answer'])))
-    return torch.stack(losses).mean()
+        add_question(changed, fork)
+    answer_ce = torch.stack(losses).mean()
+    address_ce = torch.stack(address_losses).mean() if address_losses else answer_ce.new_zeros(())
+    return (answer_ce, address_ce, len(address_losses)) if return_parts else answer_ce
 
 
 def preflight(tok, rows, limit, full_context=False, direct_only=False):
@@ -235,7 +247,10 @@ def train(args):
     validation, _ = load(args.data, 'validation')
     validation = random.Random(args.seed).sample(validation, min(args.val_worlds, len(validation)))
     torch.manual_seed(args.seed)
-    tok, cfg = tokenizer(), Config(reader_key=args.reader_key)
+    tok, cfg = tokenizer(), Config(reader_key=args.reader_key, reader_value=getattr(args, 'reader_value', 'sum'),
+                                  address_loss_weight=getattr(args, 'address_loss_weight', 0.0))
+    if read_scope == 'oracle' and cfg.address_loss_weight:
+        raise ValueError('address supervision requires full-memory reads')
     reports = {s: preflight(tok, worlds, args.max_length, direct_only=read_scope == 'oracle')
                for s, worlds in [('train', rows), ('validation', validation)]}
     if args.generation_worlds and reports['validation']['target'] > args.max_new_tokens:
@@ -265,15 +280,17 @@ def train(args):
                     check_index = 0 if stage == 'direct' else (2 if stage == 'updates' else rng.randrange(4))
                     model.train()
                     optimizer.zero_grad(set_to_none=True)
-                    loss = objective(model, tok, rows[index], check_index, args.questions_per_state,
-                                     args.seed+step, stage, read_scope)
+                    answer_ce, address_ce, address_questions = objective(model, tok, rows[index], check_index, args.questions_per_state,
+                                     args.seed+step, stage, read_scope, return_parts=True)
+                    loss = answer_ce + cfg.address_loss_weight * address_ce
                     if not torch.isfinite(loss):
                         raise ValueError('non-finite loss')
                     loss.backward()
                     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
                     optimizer.step()
                     record = dict(step=step, world=rows[index]['id'], stage=stage, check=check_index,
-                                  answer_ce=float(loss.detach()), grad_norm=float(norm), seconds=time.monotonic()-start)
+                                  answer_ce=float(answer_ce.detach()), address_ce=float(address_ce.detach()),
+                                  total_loss=float(loss.detach()), address_questions=address_questions, grad_norm=float(norm), seconds=time.monotonic()-start)
                     log.write(compact(record)+'\n')
                     print(compact(record), flush=True)
                 if step % args.val_every == 0 or step == total:
@@ -393,6 +410,8 @@ def main():
         if command == 'train':
             p.add_argument('--read-scope', choices=['full', 'oracle'], default='full',
                            help='oracle: direct QA only, with one gold-addressed record per read')
+            p.add_argument('--reader-value', choices=['sum', 'concat_mlp'], default='sum')
+            p.add_argument('--address-loss-weight', type=float, default=0.0)
             p.add_argument('--reader-key', choices=['address', 'address_content'], default='address')
             p.add_argument('--epochs', type=int, default=4)
             p.add_argument('--steps', type=int)

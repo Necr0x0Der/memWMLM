@@ -232,3 +232,60 @@ fresh `--output` directory. Training starts from scratch: this runner does not
 resume optimizer state. For a 10,000-step run, use `--steps 10000`; the ordinary
 full-memory curriculum then allocates 2,000 steps to each of its first two phases
 and 6,000 to the mixed phase. This budget does not guarantee convergence.
+
+## 9. Combined diagnostic: nonlinear values and supervised addressing (#31)
+
+This fresh 1,000-step experiment combines two changes; it cannot attribute a gain
+independently to either change. Use the existing diagnostic data, seed 42, frozen
+Qwen3-1.7B, and address-only keys. Do not initialize from the old checkpoint.
+
+`--reader-value concat_mlp` replaces the additive read payload with
+`Linear(4096, 2048) -> GELU -> Linear(2048, 2048)` applied to concatenated,
+normalized address and value vectors. Runtime memory still stores them separately.
+
+`--address-loss-weight 0.1` adds supervised addressing for current-fact questions,
+including update probes and eligible counterfactual questions. At the final prompt
+position (before any answer token), each reader averages its eight heads' attention
+probabilities and penalizes `-log(probability of the gold record)`. The loss is
+averaged over readers and eligible questions. It uses subject/relation annotations,
+not the answer value. Group/inverse questions receive answer loss only. Gold read
+addresses never restrict the bank and are not passed during evaluation/generation.
+Oracle read scope rejects this loss because selecting one record makes it trivial.
+
+Training logs contain `answer_ce`, `address_ce`, `address_questions`, and
+`total_loss = answer_ce + 0.1 * address_ce`. Validation CE and best-checkpoint
+selection still use answer CE only, comparable to previous runs. This initial
+coefficient is a diagnostic choice, not a tuned optimum. Existing checkpoints
+without these options retain the additive payload and zero auxiliary weight.
+
+```bash
+.venv/bin/python -u experiments/semantic-memory-search/run.py train \
+  --data runs/semantic-memory-search/stage-a/diagnostic-data \
+  --output runs/semantic-memory-search/stage-a/train-concat-address-loss-1000 \
+  --reader-key address --reader-value concat_mlp --address-loss-weight 0.1 \
+  --read-scope full --device cuda --steps 1000 \
+  --val-every 100 --val-worlds 8 --generation-worlds 2 \
+  --questions-per-state 3 --max-new-tokens 512 --lr 1e-4 --seed 42
+```
+
+The ordinary curriculum remains 200 direct steps, 200 update steps, and 600 mixed
+steps. The run is not gated on successful addressing. GPU training must be launched
+on a CUDA-capable machine. Use a fresh output directory for each run.
+
+```bash
+.venv/bin/python -u experiments/semantic-memory-search/run.py evaluate \
+  --data runs/semantic-memory-search/stage-a/diagnostic-data \
+  --checkpoint runs/semantic-memory-search/stage-a/train-concat-address-loss-1000/best.pt \
+  --output runs/semantic-memory-search/stage-a/train-concat-address-loss-1000-validation \
+  --device cuda --split validation --limit 16 \
+  --question-set all --questions-per-state 0 --max-new-tokens 512 \
+  --conditions memory,null,shuffled
+```
+
+Assess direct answers, changed/untouched facts, counterfactual answers, and paired
+memory versus shuffled predictions on validation, not just total exact match or
+training auxiliary loss. A drop in address loss alone is not evidence that values
+can be decoded. If retrieval improves without factual answer gains, the combined
+change has not solved the memory task. This is exploratory, single-seed validation;
+keep test untouched and make no general memory claim. To isolate causes later,
+compare `sum`/`concat_mlp` crossed with auxiliary weights `0`/`0.1` at equal budgets.

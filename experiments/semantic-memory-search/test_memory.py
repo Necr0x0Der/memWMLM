@@ -445,3 +445,71 @@ def test_loader_disables_optional_hub_kernels(monkeypatch):
             assert 'use_kernels' not in observed
     finally:
         model.close()
+
+
+def test_concat_value_and_address_supervision_gradients():
+    template = tiny()
+    template.close()
+    model = System(copy.deepcopy(template.base), Config(heads=4, layers=(0, 1),
+                   reader_value='concat_mlp', address_loss_weight=0.1))
+    template.close()
+    try:
+        memory = model.write(model.initial(), [5, 6, 7],
+                             [((0, 0), [8, 9]), ((1, 0), [10, 11])])
+        ce, ace = model.loss(memory, [1, 7], [12, 2], address_key=(1, 0), return_parts=True)
+        assert torch.isfinite(ce) and torch.isfinite(ace) and ace > 0
+        (ce + 0.1*ace).backward()
+        for reader in model.readers.values():
+            assert reader.value_mlp[0].weight.grad.abs().sum() > 0
+            assert reader.key_address.weight.grad.abs().sum() > 0
+            assert reader.attention.in_proj_weight.grad.abs().sum() > 0
+            assert reader.value_address.weight.grad is None
+        assert model.writer.attention.in_proj_weight.grad.abs().sum() > 0
+        assert all(p.grad is None for p in model.base.parameters())
+        assert model._active is None and model._address_supervision is None
+        # Stored interface weights round-trip for the new configuration.
+        weights = model.weights()
+        model.restore(weights)
+        with torch.no_grad():
+            # Gold answer tokens cannot influence the supervised prompt position.
+            _, other = model.loss(memory.detach(), [1, 7], [30, 31, 2],
+                                  address_key=(1, 0), return_parts=True)
+            torch.testing.assert_close(ace.detach(), other, atol=1e-6, rtol=1e-5)
+    finally:
+        model.close()
+
+
+def test_address_loss_targets_actual_attention_and_has_gradient():
+    model = tiny()
+    try:
+        memory = model.write(model.initial(), [4, 5],
+                             [((0, 0), [8]), ((1, 0), [9]), ((2, 0), [10])]).detach()
+        reader = model.readers['0']
+        hidden = torch.randn(1, 1, 32)
+        a = reader.norm(memory.addresses)
+        keys = reader.key_address(a)
+        values = reader.value_address(a) + reader.value_content(reader.norm(memory.values))
+        _, weights = reader.attention(reader.norm(hidden), keys, values, need_weights=True)
+        loss = reader.address_loss(hidden, memory, 1)
+        torch.testing.assert_close(loss, -weights[0, 0, 1].log())
+        loss.backward()
+        assert reader.key_address.weight.grad.abs().sum() > 0
+        assert reader.attention.in_proj_weight.grad.abs().sum() > 0
+        assert reader.value_content.weight.grad is None
+    finally:
+        model.close()
+
+
+def test_objective_address_supervision_does_not_change_validation_ce():
+    model = tiny()
+    model.cfg.address_loss_weight = 0.1
+    tok = Tokenizer()
+    world = make_world('train', 0, 42)
+    try:
+        ce, ace, count = objective(model, tok, world, 0, 1, 42, stage='direct', return_parts=True)
+        assert count > 0 and ace > 0
+        with torch.no_grad():
+            validation = objective(model, tok, world, 0, 1, 42, stage='direct')
+        torch.testing.assert_close(ce, validation)
+    finally:
+        model.close()

@@ -1,5 +1,6 @@
 """Stage A training/evaluation, plus explicit oracle-read diagnostics for direct QA."""
 import argparse
+from contextlib import ExitStack
 from collections import defaultdict
 from dataclasses import asdict
 from functools import lru_cache
@@ -187,8 +188,11 @@ def answer_equal(pred, target):
     return type(pred) is type(target) and pred == target
 
 
-def generate_row(model, tok, memory, q, maximum, limit):
-    prefix = prompt(tok, ANSWER_PROMPT+q['question'])
+def generate_row(model, tok, memory, q, maximum, limit, source=None):
+    text = ANSWER_PROMPT+q['question']
+    if source is not None:
+        text = source+'\n\n'+ANSWER_PROMPT.replace('from memory only', 'from the text above')+q['question']
+    prefix = prompt(tok, text)
     if len(prefix)+maximum > min(limit, model.base.config.max_position_embeddings):
         raise ValueError('generation would exceed context limit')
     tokens, ended = model.generate(memory, prefix, maximum, tok.eos_token_id)
@@ -318,6 +322,9 @@ def train(args):
 
 def evaluate(args):
     direct_only = getattr(args, 'question_set', 'all') == 'direct'
+    diagnostics = getattr(args, 'diagnostics', False)
+    if diagnostics and not direct_only:
+        raise ValueError('diagnostics require --question-set direct')
     conditions = args.conditions.split(',')
     if any(c.startswith('oracle') for c in conditions) and not direct_only:
         raise ValueError('oracle conditions require --question-set direct')
@@ -343,14 +350,23 @@ def evaluate(args):
     model.restore(cp['weights'])
     records, storage = [], []
     try:
-        with torch.no_grad(), (args.output/'predictions.jsonl').open('w', buffering=1) as stream:
-            def emit(world, label, condition, active, q):
-                result = generate_row(model, tok, active, q, args.max_new_tokens, args.max_length)
+        with torch.no_grad(), ExitStack() as stack:
+            stream = stack.enter_context((args.output/'predictions.jsonl').open('w', buffering=1))
+            diagnostic_stream = stack.enter_context((args.output/'diagnostics.jsonl').open('w', buffering=1)) if diagnostics else None
+            def emit(world, label, condition, active, q, book, source=None):
+                result = generate_row(model, tok, active, q, args.max_new_tokens, args.max_length, source)
                 row = dict(world=world['id'], profile=world['profile'], stage=label,
                            kind=q['kind'], condition=condition,
                            read_records=len(active.keys) if active is not None else 0, **result)
                 records.append(row)
                 stream.write(compact(row)+'\n')
+                if diagnostic_stream is not None and active is not None:
+                    query = q['query']
+                    key = (book.entities[query['subject']], book.relations[query['relation']])
+                    details = model.diagnose(active, prompt(tok, ANSWER_PROMPT+q['question']),
+                                             encoded_target(tok, q['answer']), key)
+                    diagnostic_stream.write(compact(dict(world=world['id'], stage=label,
+                        kind=q['kind'], condition=condition, question=q['question'], **details))+'\n')
                 dump(args.output/'summary.json', summarize(records))
             for world in rows:
                 states, book = unroll(model, tok, world['episodes'])
@@ -366,27 +382,16 @@ def evaluate(args):
                             active = read_condition(memory, book, q, condition, args.seed)
                             if condition == 'full_context':
                                 source = '\n'.join(e['text'] for e in world['episodes'][:check['after']])
-                                text = source+'\n\n'+ANSWER_PROMPT.replace('from memory only', 'from the text above')+q['question']
-                                prefix = prompt(tok, text)
-                                if len(prefix)+args.max_new_tokens > min(args.max_length, model.base.config.max_position_embeddings):
-                                    raise ValueError('full context exceeds model limit')
-                                tokens, ended = model.generate(None, prefix, args.max_new_tokens, tok.eos_token_id)
-                                pred, raw, error = parse_output(tok, tokens, ended)
-                                row = dict(world=world['id'], stage=check['label'], profile=world['profile'],
-                                    condition=condition, kind=q['kind'], question=q['question'], target=q['answer'],
-                                    prediction=pred, raw=raw, error=error, correct=error is None and answer_equal(pred, q['answer']))
-                                records.append(row)
-                                stream.write(compact(row)+'\n')
+                                emit(world, check['label'], condition, active, q, book, source)
                             else:
-                                emit(world, check['label'], condition, active, q)
+                                emit(world, check['label'], condition, active, q, book)
                 fork = counterfactual_question(world)
                 changed, fork_book = unroll(model, tok, fork['episodes'])
                 # The same paired alternative is reported for all requested memory controls.
                 for condition in conditions:
-                    if condition in ('no_source', 'full_context'):
-                        continue
                     active = read_condition(changed[-1], fork_book, fork, condition, args.seed)
-                    emit(world, 'counterfactual', condition, active, fork)
+                    source = '\n'.join(e['text'] for e in fork['episodes']) if condition == 'full_context' else None
+                    emit(world, 'counterfactual', condition, active, fork, fork_book, source)
                 print(compact({'world': world['id'], 'predictions': len(records)}), flush=True)
         dump(args.output/'summary.json', summarize(records))
         dump(args.output/'storage.json', {'states': storage, 'note': 'Live tensors plus logical int64 IDs; Python container/tokenizer/model overhead excluded. No episode archive.'})
@@ -421,6 +426,7 @@ def main():
             p.add_argument('--generation-worlds', type=int, default=1)
             p.add_argument('--dry-run', action='store_true')
         else:
+            p.add_argument('--diagnostics', action='store_true', help='teacher-forced per-layer/head measurements for direct QA')
             p.add_argument('--checkpoint', type=Path, required=True)
             p.add_argument('--split', choices=['train', 'validation', 'test'], default='validation')
             p.add_argument('--question-set', choices=['all', 'direct'], default='all')

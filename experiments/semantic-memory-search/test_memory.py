@@ -276,14 +276,17 @@ def test_train_evaluate_pipeline_and_checkpoint_format(tmp_path, monkeypatch):
     oracle_eval.output = tmp_path/'oracle-eval'
     oracle_eval.split = 'train'
     oracle_eval.question_set = 'direct'
+    oracle_eval.diagnostics = True
     oracle_eval.conditions = 'memory,oracle,oracle_null,oracle_shuffled,no_source'
     run.evaluate(oracle_eval)
     diagnostic = [json.loads(s) for s in (oracle_eval.output/'predictions.jsonl').read_text().splitlines()]
+    attention_rows = [json.loads(s) for s in (oracle_eval.output/'diagnostics.jsonl').read_text().splitlines()]
+    assert attention_rows and all(r['teacher_forced'] for r in attention_rows)
     assert all(r['kind'] in ('direct_lives_in', 'counterfactual') for r in diagnostic)
     assert all(r['read_records'] == 1 for r in diagnostic if r['condition'].startswith('oracle'))
     assert all(r['read_records'] == 2 for r in diagnostic if r['condition'] == 'memory')
     assert {r['condition'] for r in diagnostic if r['kind'] == 'counterfactual'} == {
-        'memory', 'oracle', 'oracle_null', 'oracle_shuffled'}
+        'memory', 'oracle', 'oracle_null', 'oracle_shuffled', 'no_source'}
     oracle_eval.question_set = 'all'
     with pytest.raises(ValueError, match='question-set direct'):
         run.evaluate(oracle_eval)
@@ -310,6 +313,17 @@ def test_train_evaluate_pipeline_and_checkpoint_format(tmp_path, monkeypatch):
     ev.output = tmp_path/'legacy-eval'
     run.evaluate(ev)
     assert json.loads((ev.output/'run.json').read_text())['config']['reader_key'] == 'address_content'
+    import capacity
+    monkeypatch.setattr(capacity, 'tokenizer', lambda: tok)
+    monkeypatch.setattr(capacity, 'load', lambda *args: ([copy.deepcopy(world)], {'schema': 'software-test'}))
+    monkeypatch.setattr(capacity, 'load_system', factory)
+    for mode in ('free', 'writer'):
+        ca = SimpleNamespace(data=args.data, output=tmp_path/('capacity-'+mode), device='cpu',
+            seed=42, world=0, layers=[0, 1], values=mode, steps=1, eval_every=1, lr=.001,
+            max_length=4096, max_new_tokens=32)
+        capacity.train(ca)
+        assert json.loads((ca.output/'completed.json').read_text())['in_sample'] is True
+        assert json.loads((ca.output/'evaluation-1.json').read_text())['diagnostics']
     cp['format'] = 'recurrent-semantic-memory-1'
     torch.save(cp, tmp_path/'old.pt')
     ev.checkpoint = tmp_path/'old.pt'
@@ -511,5 +525,51 @@ def test_objective_address_supervision_does_not_change_validation_ce():
         with torch.no_grad():
             validation = objective(model, tok, world, 0, 1, 42, stage='direct')
         torch.testing.assert_close(ce, validation)
+    finally:
+        model.close()
+
+
+def test_diagnostics_are_observational_and_causally_aligned():
+    model = tiny()
+    try:
+        with torch.no_grad():
+            memory = model.write(model.initial(), [5, 6], [((0, 0), [7]), ((1, 0), [8])])
+            before = model.loss(memory, [1, 9], [10, 11, 2])
+            result = model.diagnose(memory, [1, 9], [10, 11, 2], (1, 0))
+            after = model.loss(memory, [1, 9], [10, 11, 2])
+            other = model.diagnose(memory, [1, 9], [25, 26, 2], (1, 0))
+        torch.testing.assert_close(before, after)
+        assert result['answer_ce'] == float(before)
+        assert result['prediction_positions'] == [1, 2]
+        assert result['target_token_ids'] == [10, 11]
+        assert len(result['readers']) == 2
+        for r, s in zip(result['readers'], other['readers']):
+            mass = torch.tensor(r['gold_mass'])
+            assert mass.shape == (4, 2)
+            assert ((mass >= 0) & (mass <= 1)).all()
+            # First prediction cannot depend on any teacher-forced answer token.
+            torch.testing.assert_close(mass[:, 0], torch.tensor(s['gold_mass'])[:, 0])
+            assert 0 < r['gate'] < 1 and len(r['update_to_residual']) == 2
+        assert model._diagnostics is None and model._active is None
+    finally:
+        model.close()
+
+
+def test_capacity_arms_start_equal_and_free_values_bypass_writer():
+    from capacity import learnable_memory
+    model, tok = tiny(), Tokenizer()
+    world = dict(episodes=[dict(text='A lives in X. B lives in Y.',
+                 operations=[['A', 'lives_in', 'X'], ['B', 'lives_in', 'Y']])], checks=[dict(after=1)])
+    try:
+        with torch.no_grad():
+            states, book = unroll(model, tok, world['episodes'])
+            initial = states[-1].detach()
+        free = torch.nn.Parameter(initial.values.clone())
+        a = learnable_memory(model, tok, world, initial, book, free)
+        b = learnable_memory(model, tok, world, initial, book, None)
+        torch.testing.assert_close(a.values, b.values)
+        model.loss(a.select((0, 0)), [1, 7], [12, 2]).backward()
+        assert free.grad.abs().sum() > 0
+        assert all(p.grad is None for p in model.writer.parameters())
     finally:
         model.close()

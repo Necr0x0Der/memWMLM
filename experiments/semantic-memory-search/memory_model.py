@@ -28,6 +28,8 @@ class Config:
     reader_key: str = 'address'
     reader_value: str = 'sum'
     address_loss_weight: float = 0.0
+    address_positions: str = 'prompt'
+    address_head_reduction: str = 'mean_probability'
 
 
 @dataclass(frozen=True)
@@ -104,6 +106,7 @@ class Reader(nn.Module):
         super().__init__()
         self.reader_key = cfg.reader_key
         self.reader_value = cfg.reader_value
+        self.address_head_reduction = cfg.address_head_reduction
         self.norm = nn.LayerNorm(hidden)
         self.key_address = nn.Linear(hidden, hidden, bias=False)
         self.key_content = nn.Linear(hidden, hidden, bias=False)
@@ -133,16 +136,22 @@ class Reader(nn.Module):
         return (read * torch.sigmoid(self.gate)).to(hidden.dtype)
 
 
-    def address_loss(self, hidden, memory, index):
-        """Supervise mean head attention at the last prompt position only."""
+    def address_weights(self, hidden, memory):
+        """Return [batch, head, query position, record] without averaging heads."""
         a = self.norm(memory.addresses.float())
         keys = self.key_address(a)
         if self.reader_key == 'address_content':
             keys = keys + self.key_content(self.norm(memory.values.float()))
         # Same Q/K and attention distribution as forward; values do not affect weights.
         _, weights = self.attention(self.norm(hidden.float()), keys, keys,
-                                   need_weights=True, average_attn_weights=True)
-        return -weights[0, 0, index].clamp_min(1e-8).log()
+                                   need_weights=True, average_attn_weights=False)
+        return weights
+
+    def address_loss(self, hidden, memory, index):
+        probabilities = self.address_weights(hidden, memory)[..., index]
+        if self.address_head_reduction == 'mean_probability':
+            probabilities = probabilities.mean(dim=1)
+        return -probabilities.clamp_min(1e-8).log().mean()
 
 
 class System(nn.Module):
@@ -153,6 +162,8 @@ class System(nn.Module):
             raise ValueError('invalid reader value mode or address loss weight')
         if cfg.reader_key not in ('address', 'address_content'):
             raise ValueError('invalid reader key mode')
+        if cfg.address_positions not in ('prompt', 'answer') or cfg.address_head_reduction not in ('mean_probability', 'per_head'):
+            raise ValueError('invalid address supervision mode')
         if cfg.heads < 1 or hidden % cfg.heads:
             raise ValueError('heads must divide hidden_size')
         if not cfg.layers or len(set(cfg.layers)) != len(cfg.layers) or any(
@@ -164,6 +175,7 @@ class System(nn.Module):
         self.readers = nn.ModuleDict({str(i): Reader(hidden, cfg) for i in cfg.layers}).to(self.device)
         self._active = None
         self._address_supervision = None
+        self._diagnostics = None
         self._handles = [base.model.layers[i].register_forward_hook(self._hook(i)) for i in cfg.layers]
 
     @property
@@ -194,9 +206,21 @@ class System(nn.Module):
             hidden = output[0] if isinstance(output, tuple) else output
             reader = self.readers[str(index)]
             if self._address_supervision is not None:
-                position, target, losses = self._address_supervision
-                losses.append(reader.address_loss(hidden[:, position:position+1], self._active, target))
-            hidden = hidden + reader(hidden, self._active)
+                positions, target, losses = self._address_supervision
+                losses.append(reader.address_loss(hidden[:, positions], self._active, target))
+            update = reader(hidden, self._active)
+            if self._diagnostics is not None:
+                positions, target, rows = self._diagnostics
+                weights = reader.address_weights(hidden[:, positions], self._active)[0]
+                before = hidden[:, positions].float().norm(dim=-1)
+                delta = update[:, positions].float().norm(dim=-1)
+                rows.append(dict(layer=index, gate=float(reader.gate.sigmoid()),
+                    gold_mass=weights[..., target].cpu().tolist(),
+                    top_record=weights.argmax(dim=-1).cpu().tolist(),
+                    entropy=(-(weights * weights.clamp_min(1e-8).log()).sum(dim=-1)).cpu().tolist(),
+                    residual_norm=before[0].cpu().tolist(), update_norm=delta[0].cpu().tolist(),
+                    update_to_residual=(delta / before.clamp_min(1e-8))[0].cpu().tolist()))
+            hidden = hidden + update
             return (hidden, *output[1:]) if isinstance(output, tuple) else hidden
         return apply
 
@@ -243,7 +267,10 @@ class System(nn.Module):
             active = Memory(memory.keys, memory.addresses, values)
             auxiliary = []
             if address_key is not None:
-                self._address_supervision = (len(prefix)-1, active.keys.index(address_key), auxiliary)
+                # Causal shift: position p-1 predicts target[0]. Exclude EOS
+                # supervision in answer mode; JSON punctuation is retained.
+                stop = len(prefix) if self.cfg.address_positions == 'prompt' else len(prefix)+max(1, len(target)-1)-1
+                self._address_supervision = (slice(len(prefix)-1, stop), active.keys.index(address_key), auxiliary)
             try:
                 with self.reading(active):
                     hidden = self.base.model(input_ids=ids, use_cache=False).last_hidden_state
@@ -262,6 +289,29 @@ class System(nn.Module):
                            if torch.is_grad_enabled() else chunk_loss(*args))
         answer_ce = loss/len(targets)
         return (answer_ce, address_ce) if return_parts else answer_ce
+
+    @torch.no_grad()
+    def diagnose(self, memory, prefix, target, address_key):
+        """Teacher-forced read diagnostics. Gold address is measurement only.
+
+        Arrays are [head, answer-prediction position]; target includes final EOS.
+        Forward reads are unchanged and never receive the gold address.
+        """
+        if not prefix or len(target) < 2 or self._diagnostics is not None:
+            raise ValueError('invalid diagnostic scope/prefix/target')
+        rows = []
+        index = memory.keys.index(address_key)
+        positions = slice(len(prefix)-1, len(prefix)+len(target)-2)
+        self._diagnostics = (positions, index, rows)
+        try:
+            ce, ace = self.loss(memory, prefix, target, address_key=address_key, return_parts=True)
+        finally:
+            self._diagnostics = None
+        return dict(answer_ce=float(ce), address_ce=float(ace),
+                    weighted_address_ce=float(ace)*self.cfg.address_loss_weight,
+                    target_record=index, records=len(memory.keys), chance_mass=1/len(memory.keys),
+                    prediction_positions=list(range(positions.start, positions.stop)),
+                    target_token_ids=target[:-1], readers=rows, teacher_forced=True)
 
     @torch.no_grad()
     def generate(self, memory, prefix, max_new_tokens, eos):

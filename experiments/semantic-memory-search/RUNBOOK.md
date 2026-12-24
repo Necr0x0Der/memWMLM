@@ -289,3 +289,171 @@ can be decoded. If retrieval improves without factual answer gains, the combined
 change has not solved the memory task. This is exploratory, single-seed validation;
 keep test untouched and make no general memory claim. To isolate causes later,
 compare `sum`/`concat_mlp` crossed with auxiliary weights `0`/`0.1` at equal budgets.
+
+## 10. Localizing the Stage-A read failure (2026-12-24)
+
+Run from the repository root. These commands retain the current addressed
+architecture. Existing run directories are never overwritten. Choose a new
+`DIAG_ROOT` for a repeat. CUDA is required for the practical Qwen runs below.
+The diagnostic code has CPU software tests; those tests do not establish model
+quality. Reader layer indices are zero-based, and injection is after the block.
+
+```bash
+DATA=runs/semantic-memory-search/stage-a/diagnostic-data
+CKPT=runs/semantic-memory-search/stage-a/train-concat-address-loss-1000/best.pt
+DIAG_ROOT=runs/semantic-memory-search/stage-a/read-diagnosis-20261224
+```
+
+### Step 1. Text reference on the same direct questions
+
+Evaluate all direct questions and update probes in the first 16 validation
+worlds. Counterfactual questions now run for text/no-source controls as well as
+memory controls. Earlier outputs that omitted those baseline rows remain intact.
+The text reference receives the complete message history up to each checkpoint.
+It tests comprehension of the task and updates with the source available.
+
+```bash
+.venv/bin/python -u experiments/semantic-memory-search/run.py evaluate \
+  --data "$DATA" --checkpoint "$CKPT" --output "$DIAG_ROOT/text-validation" \
+  --device cuda --split validation --limit 16 --question-set direct \
+  --questions-per-state 0 --max-new-tokens 64 --max-length 4096 \
+  --conditions full_context,no_source
+```
+
+Inspect `summary.json` and `predictions.jsonl`. Report each condition's numerator
+and denominator, direct relation types, changed, untouched, and counterfactual
+questions separately. If text fails, inspect the actual predictions before
+attributing the problem to memory. This runner still constructs writer states
+for baseline-only evaluation, so the baseline command includes unnecessary write
+computation but does not expose those states to the text/no-source answer model.
+
+### Step 2. Current checkpoint, full bank versus oracle on train and validation
+
+This does not train anything. Oracle retains the correct existing record.
+Oracle-shuffled permutes values within each relation BEFORE selecting that row,
+so the original address remains while its content changes.
+
+```bash
+for SPLIT in train validation; do
+  .venv/bin/python -u experiments/semantic-memory-search/run.py evaluate \
+    --data "$DATA" --checkpoint "$CKPT" --output "$DIAG_ROOT/memory-$SPLIT" \
+    --device cuda --split "$SPLIT" --limit 16 --question-set direct \
+    --questions-per-state 0 --max-new-tokens 64 --max-length 4096 \
+    --conditions memory,null,shuffled,oracle,oracle_null,oracle_shuffled
+ done
+```
+
+Compare oracle with memory to assess the contribution of routing. Compare oracle
+with oracle-null and oracle-shuffled to assess dependence on the value channel.
+Oracle failure alone does not distinguish a poor writer from a poor reader.
+Compare the same validation questions with step 1. Train scores are in-sample.
+
+### Step 3. Fixed-example capacity diagnostic, free values versus writer
+
+These runs start from scratch. Use the same first train world, initial state,
+ten direct questions, seed, readers, learning rate, and budget in both arms.
+There are no updates in this experiment. Each question receives its correct
+record. The `free` arm directly optimizes one vector per address plus readers;
+the writer is bypassed and frozen. The `writer` arm trains the usual writer plus
+readers. Free values start from the same initial writer outputs as the writer arm.
+Thus step-zero generation should match between these two arms at the same layers.
+
+```bash
+for VALUES in free writer; do
+  .venv/bin/python -u experiments/semantic-memory-search/capacity.py \
+    --data "$DATA" --output "$DIAG_ROOT/capacity-$VALUES-early" \
+    --device cuda --values "$VALUES" --layers 0 1 2 3 --world 0 \
+    --steps 100 --eval-every 50 --lr 1e-4 --seed 42 --max-new-tokens 64
+ done
+```
+
+Read `evaluation-0.json`, `evaluation-50.json`, and `evaluation-100.json`.
+Every evaluation includes oracle/null/shuffled generation, raw answers, and
+teacher-forced diagnostics. `questions.json` records the fixed questions.
+`last.pt` has a separate diagnostic format and is not accepted by `run.py evaluate`.
+
+Success here means capacity to fit these examples only. Reader weights may
+memorize the answers, so success without a null/shuffled gap does not demonstrate
+reading. Free-value success with a control gap but writer failure points to the
+additional source-to-value mapping difficulty. Failure after 100 steps is a
+budget-limited result, not proof of architectural impossibility. Keep this table
+separate from the 16-world evaluations. The free arm has different optimization
+constraints and trainable parameter counts from the writer arm.
+
+### Step 4. Per-reader and per-head measurements on the existing checkpoint
+
+Start with two validation worlds to inspect logs. Use 16 in a fresh directory
+if reporting aggregate measurements over the full validation subset.
+
+```bash
+.venv/bin/python -u experiments/semantic-memory-search/run.py evaluate \
+  --data "$DATA" --checkpoint "$CKPT" --output "$DIAG_ROOT/attention-validation" \
+  --device cuda --split validation --limit 2 --question-set direct \
+  --questions-per-state 0 --max-new-tokens 64 --max-length 4096 \
+  --conditions memory,null,shuffled,oracle --diagnostics
+```
+
+`diagnostics.jsonl` has one record per question and condition. Each reader reports
+`gate`, `gold_mass[head][position]`, `top_record[head][position]`, entropy, and
+`update_to_residual[position]` (L2 norm of the gated addition divided by the
+pre-addition hidden-state norm). `chance_mass` is the uniform reference.
+Positions predict the JSON answer tokens, excluding EOS. Position zero in these
+arrays is the final prompt position, which predicts the first answer token.
+Later positions have gold answer prefixes (teacher forcing); these measurements
+must not be described as free-generation attention. Free-generation accuracy is
+recorded separately in `predictions.jsonl`.
+
+`answer_ce`, `address_ce`, and `weighted_address_ce` are recorded separately.
+The address loss uses the checkpoint's configuration. Existing checkpoints retain
+prompt-only supervision and mean head probability before the logarithm. The code
+already computes each reader's logarithm separately and then averages losses.
+Loss magnitudes do not establish relative gradient strength. A large gate or
+correct attention does not establish that the transmitted content is useful.
+
+### Step 5. Matched middle-layer comparison
+
+Qwen3-1.7B has 28 blocks. Repeat step 3 with layers 12-15. Both arms are fresh
+runs with the same seed and budget. Do not move pretrained reader weights to new
+layers. The test changes injection location only relative to the matching early
+arm; it does not change auxiliary supervision or checkpoint selection.
+
+```bash
+for VALUES in free writer; do
+  .venv/bin/python -u experiments/semantic-memory-search/capacity.py \
+    --data "$DATA" --output "$DIAG_ROOT/capacity-$VALUES-middle" \
+    --device cuda --values "$VALUES" --layers 12 13 14 15 --world 0 \
+    --steps 100 --eval-every 50 --lr 1e-4 --seed 42 --max-new-tokens 64
+ done
+```
+
+Compare final-step generation and control gaps with the corresponding early-layer
+run. This tests fitting the fixed examples. It does not establish generalization
+or identify the best layers for memory. Proceed to larger training only after
+interpreting these diagnostics. All runs keep the held-out test split untouched.
+
+For concise output from evaluation files:
+
+```bash
+.venv/bin/python experiments/semantic-memory-search/diagnostic_report.py \
+  "$DIAG_ROOT/text-validation" "$DIAG_ROOT/memory-validation"
+```
+
+The same command accepts capacity `evaluation-100.json` files and directories
+containing `diagnostics.jsonl`.
+
+Alternatively, the launcher supplies all arguments above. Run one step at a time:
+
+```bash
+bash experiments/semantic-memory-search/diagnostic_steps.sh 1
+bash experiments/semantic-memory-search/diagnostic_steps.sh 2
+bash experiments/semantic-memory-search/diagnostic_steps.sh 3
+bash experiments/semantic-memory-search/diagnostic_steps.sh 4
+bash experiments/semantic-memory-search/diagnostic_steps.sh 5
+```
+
+The launcher uses the data/checkpoint/output paths shown at the start of this
+section and CUDA. Override `DATA`, `CKPT`, `DIAG_ROOT`, `DEVICE`, or `PYTHON` in
+its environment when needed, for example `DIAG_ROOT=runs/diagnosis-repeat bash
+experiments/semantic-memory-search/diagnostic_steps.sh 1`. Shell variables set
+without `export` are not inherited by the launcher. Steps 3 and 5 each launch two
+100-step training runs; the other steps only evaluate. No step runs automatically.

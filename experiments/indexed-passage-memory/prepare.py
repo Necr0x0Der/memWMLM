@@ -7,6 +7,7 @@ from pathlib import Path
 import random
 from statistics import mean
 from fetch_data import REVISION
+from paths import DEFAULT_RAW, DEFAULT_DATA
 
 FORMAT = 'indexed-passage-quail-1'
 
@@ -129,8 +130,8 @@ def read_split(directory, split):
 
 if __name__ == '__main__':
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--raw',type=Path,required=True)
-    p.add_argument('--output',type=Path,required=True)
+    p.add_argument('--raw',type=Path,default=DEFAULT_RAW)
+    p.add_argument('--output',type=Path,default=DEFAULT_DATA)
     p.add_argument('--paragraphs-per-group',type=int,default=8)
     p.add_argument('--min-questions',type=int,default=5)
     p.add_argument('--seed',type=int,default=42)

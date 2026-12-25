@@ -1,6 +1,17 @@
 # Indexed passage memory runbook
 
-Run from the repository root. Every new run/bank/report needs a new output
+No `export`, `PYTHONPATH`, or virtualenv activation is required. Commands below
+use the project interpreter directly. Start in the repository root:
+
+```bash
+cd /media/sveta/hdisk6/singnet/memWMLM
+```
+
+Scripts locate the local `src/` package and default data directories relative
+to their own location, even when called from another working directory. Explicit
+relative path overrides still resolve against the current working directory.
+
+Every new run/bank/report needs a new output
 path; commands refuse to overwrite existing directories. Preserve old results.
 Qwen3-1.7B must already be in the local Hugging Face cache at the revision in the
 config. The loader uses `local_files_only=True`. A CUDA device is required for
@@ -17,13 +28,15 @@ If missing, install into the project environment:
 ```
 
 ```bash
-.venv/bin/python experiments/indexed-passage-memory/fetch_data.py \
-  --output datasets/indexed-passage-memory/quail-raw
-.venv/bin/python experiments/indexed-passage-memory/prepare.py \
-  --raw datasets/indexed-passage-memory/quail-raw \
-  --output runs/indexed-passage-memory/quail-data
+.venv/bin/python experiments/indexed-passage-memory/fetch_data.py
+.venv/bin/python experiments/indexed-passage-memory/prepare.py
 .venv/bin/python -m pytest -q experiments/indexed-passage-memory/test_indexed.py
 ```
+
+The download defaults to `datasets/indexed-passage-memory/quail-raw`; preparation
+writes `runs/indexed-passage-memory/quail-data`. Training and bank commands use
+that prepared dataset by default. Override with `--output`/`--raw`/`--data-dir`
+only when needed.
 
 Data preparation has already been run in the current workspace. Reuse that
 prepared directory; do not run `prepare.py` over it. Raw data and runs are ignored
@@ -35,7 +48,7 @@ Start with 32 questions as a smoke check, not a reportable result:
 
 ```bash
 .venv/bin/python experiments/indexed-passage-memory/bank.py baseline \
-  --data-dir runs/indexed-passage-memory/quail-data --split validation \
+  --split validation \
   --limit-questions 32 \
   --output runs/indexed-passage-memory/text-smoke
 ```
@@ -62,7 +75,6 @@ with out.open('x') as stream:
     json.dump(cfg, stream, indent=2)
 PY
 .venv/bin/python experiments/indexed-passage-memory/run.py \
-  --data-dir runs/indexed-passage-memory/quail-data \
   --config runs/indexed-passage-memory/smoke-config.json \
   --output runs/indexed-passage-memory/train-smoke
 ```
@@ -72,7 +84,6 @@ assertion that 1,000 steps are enough. Review the ceiling and smoke first.
 
 ```bash
 .venv/bin/python experiments/indexed-passage-memory/run.py \
-  --data-dir runs/indexed-passage-memory/quail-data \
   --output runs/indexed-passage-memory/train-learned-128
 ```
 
@@ -83,7 +94,6 @@ Resume an interrupted run in its original directory:
 
 ```bash
 .venv/bin/python experiments/indexed-passage-memory/run.py \
-  --data-dir runs/indexed-passage-memory/quail-data \
   --output runs/indexed-passage-memory/train-learned-128 \
   --resume runs/indexed-passage-memory/train-learned-128/last.pt
 ```
@@ -98,7 +108,7 @@ older checkpoints; start a fresh run and rebuild its bank.
 
 ```bash
 .venv/bin/python experiments/indexed-passage-memory/bank.py build \
-  --data-dir runs/indexed-passage-memory/quail-data --split validation \
+  --split validation \
   --checkpoint runs/indexed-passage-memory/train-learned-128/best.pt \
   --output runs/indexed-passage-memory/bank-validation-best
 ```
@@ -112,7 +122,6 @@ checkpoint hash. To evaluate `last.pt`, build a separate bank from it.
 
 ```bash
 .venv/bin/python experiments/indexed-passage-memory/bank.py evaluate \
-  --data-dir runs/indexed-passage-memory/quail-data \
   --checkpoint runs/indexed-passage-memory/train-learned-128/best.pt \
   --bank runs/indexed-passage-memory/bank-validation-best \
   --limit-questions 32 \
@@ -136,12 +145,10 @@ on test results.
 
 ```bash
 .venv/bin/python experiments/indexed-passage-memory/bank.py build \
-  --data-dir runs/indexed-passage-memory/quail-data \
   --split train --question-set probe \
   --checkpoint runs/indexed-passage-memory/train-learned-128/best.pt \
   --output runs/indexed-passage-memory/bank-train-probe
 .venv/bin/python experiments/indexed-passage-memory/bank.py evaluate \
-  --data-dir runs/indexed-passage-memory/quail-data \
   --checkpoint runs/indexed-passage-memory/train-learned-128/best.pt \
   --bank runs/indexed-passage-memory/bank-train-probe \
   --output runs/indexed-passage-memory/eval-train-probe

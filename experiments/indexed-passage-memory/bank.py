@@ -13,6 +13,7 @@ from index import SearchIndex
 from model import generate
 from prepare import read_split, digest, dump
 from run import load_model, validate, provenance
+from paths import DEFAULT_DATA
 
 FORMAT = 'indexed-passage-bank-3'
 
@@ -202,7 +203,7 @@ def main():
     sub=p.add_subparsers(dest='command',required=True)
     for name in ('baseline','build','evaluate'):
         s=sub.add_parser(name)
-        s.add_argument('--data-dir',type=Path,required=True)
+        s.add_argument('--data-dir',type=Path,default=DEFAULT_DATA)
         s.add_argument('--output',type=Path,required=True)
         s.add_argument('--device',default='cuda')
         if name in ('baseline','build'):

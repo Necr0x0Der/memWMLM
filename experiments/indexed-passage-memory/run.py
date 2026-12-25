@@ -11,6 +11,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 
 from model import PassageMemory, answer_loss, retrieval_loss
 from prepare import digest, read_split
+from paths import DEFAULT_DATA
 
 
 def load_model(config, device):
@@ -86,7 +87,7 @@ def provenance(args, config):
     commit = subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
     return dict(config=config, manifest_sha256=digest(args.data_dir / 'manifest.json'), git_commit=commit,
         torch_version=str(torch.__version__), source_hashes={name: digest(Path(__file__).with_name(name))
-        for name in ['run.py', 'model.py', 'prepare.py', 'index.py', 'bank.py']})
+        for name in ['run.py', 'model.py', 'prepare.py', 'index.py', 'bank.py', 'paths.py']})
 
 
 def train(args):
@@ -184,7 +185,7 @@ def train(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--data-dir', type=Path, required=True)
+    parser.add_argument('--data-dir', type=Path, default=DEFAULT_DATA)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--device', default='cuda')
     parser.add_argument('--config', type=Path, default=Path(__file__).with_name('qwen3-1.7b.json'))

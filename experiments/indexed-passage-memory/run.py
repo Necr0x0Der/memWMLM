@@ -12,6 +12,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 from model import PassageMemory, answer_loss, retrieval_loss
 from prepare import digest, read_split
 from paths import DEFAULT_DATA
+from progress import review
 
 
 def load_model(config, device):
@@ -34,7 +35,8 @@ def validate(config):
     for key in ['content_vectors', 'content_width', 'key_width', 'reader_heads',
                 'block_tokens', 'top_k', 'steps', 'validation_every', 'validation_questions',
                 'max_new_tokens', 'questions_per_step', 'retrieval_temperature', 'learning_rate',
-                'hnsw_m', 'ef_construction', 'ef_search', 'index_threads']:
+                'hnsw_m', 'ef_construction', 'ef_search', 'index_threads',
+                'progress_every', 'progress_questions']:
         if config[key] <= 0:
             raise ValueError(f'{key} must be positive')
     if config['content_width'] % config['reader_heads']:
@@ -87,12 +89,14 @@ def provenance(args, config):
     commit = subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
     return dict(config=config, manifest_sha256=digest(args.data_dir / 'manifest.json'), git_commit=commit,
         torch_version=str(torch.__version__), source_hashes={name: digest(Path(__file__).with_name(name))
-        for name in ['run.py', 'model.py', 'prepare.py', 'index.py', 'bank.py', 'paths.py']})
+        for name in ['run.py', 'model.py', 'prepare.py', 'index.py', 'bank.py', 'paths.py', 'progress.py']})
 
 
 def train(args):
     checkpoint = torch.load(args.resume, map_location='cpu', weights_only=False) if args.resume else None
     config = checkpoint['config'] if checkpoint else json.loads(args.config.read_text())
+    config.setdefault('progress_every', 1000)
+    config.setdefault('progress_questions', 128)
     validate(config)
     if checkpoint:
         if checkpoint.get('format') != 'indexed-passage-memory-3':
@@ -129,6 +133,14 @@ def train(args):
     (args.output / name).write_text(json.dumps(meta, indent=2) + '\n')
     print(json.dumps(dict(event='initialized', training_questions=len(pairs), **meta)), flush=True)
     model.train()
+    # A failed/interrupted review is retried before any further training.
+    if checkpoint and checkpoint.get('review_due') and not (args.output / f'progress-{step:06d}.json').exists():
+        try:
+            review(model, tokenizer, heldout, args.output, step)
+            print(json.dumps(dict(event='paused_for_review', step=step)), flush=True)
+        finally:
+            model.close()
+        return
     with (args.output / 'train.jsonl').open('a') as log:
         for step in range(step + 1, config['steps'] + 1):
             i, j = random.choice(pairs)
@@ -163,23 +175,37 @@ def train(args):
             optimizer.step()
             row = dict(step=step, answer_loss=reading_loss.item(), retrieval_loss=search_loss.item(),
                        oracle_fraction=sum(scopes)/len(scopes), questions=len(questions), gradient_norm=float(norm))
-            if step % config['validation_every'] == 0 or step == config['steps']:
+            review_due = step % config['progress_every'] == 0 or step == config['steps']
+            if step % config['validation_every'] == 0 or review_due:
                 metrics = validation(model, tokenizer, heldout, validation_pairs)
                 if not all(torch.isfinite(torch.tensor(v)) for v in metrics.values()):
                     raise FloatingPointError('Non-finite validation metrics')
                 row['validation'] = metrics
                 improved = metrics['selection_loss'] < best
                 best = min(best, metrics['selection_loss'])
-                payload = dict(meta, step=step, best_validation_loss=best, output=str(args.output.resolve()),
+                payload = dict(meta, step=step, review_due=review_due, best_validation_loss=best, output=str(args.output.resolve()),
                     model_state=model.trainable_state_dict(), optimizer_state=optimizer.state_dict(),
                     python_rng=random.getstate(), torch_rng=torch.get_rng_state(),
                     cuda_rng=torch.cuda.get_rng_state_all() if args.device.startswith('cuda') else None)
+                if review_due:
+                    milestone = args.output / f'step-{step:06d}.pt'
+                    if milestone.exists():
+                        raise FileExistsError(f'Preserving existing checkpoint: {milestone}')
+                    save(milestone, payload)
                 save(args.output / 'last.pt', payload)
                 if improved:
                     save(args.output / 'best.pt', payload)
             log.write(json.dumps(row) + '\n')
             log.flush()
             print(json.dumps(row), flush=True)
+            if review_due:
+                try:
+                    review(model, tokenizer, heldout, args.output, step)
+                    event = 'completed' if step == config['steps'] else 'paused_for_review'
+                    print(json.dumps(dict(event=event, step=step, budget=config['steps'])), flush=True)
+                finally:
+                    model.close()
+                return
     model.close()
 
 

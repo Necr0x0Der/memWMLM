@@ -60,8 +60,17 @@ cross-entropy. During the first 100 steps and on half of later steps, all source
 blocks are added to top-k candidates so reading can learn before retrieval
 works. Other steps use only retrieved blocks. Validation logs oracle answer CE
 and source-passage hit@1/@k. `best.pt` minimizes oracle CE + retrieval loss;
-this is a training proxy, not a demonstration of memory use. Compare best and
-last with the controls below before drawing conclusions.
+this is a training proxy, not a demonstration of memory use.
+
+The 10,000-step budget is split into review intervals: after every 1,000 steps,
+save a separate checkpoint, evaluate the same 128 held-out validation questions,
+and stop for inspection. Each review searches the whole validation corpus with
+exact scores, reports retrieval loss/hits and oracle answer CE, and generates
+answers with retrieved/oracle/null/foreign memory and original source text.
+It records changes from the previous review; it does not automatically decide
+whether learning has plateaued. Continue only via explicit resume. Cheap
+32-question group-level validation still runs every 100 steps. Monitoring
+samples are not a substitute for full validation or the untouched final test.
 
 ## Why HNSW
 

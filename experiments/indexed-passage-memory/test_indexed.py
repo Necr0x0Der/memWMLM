@@ -31,7 +31,7 @@ def config():
     cfg = json.loads(Path(__file__).with_name('qwen3-1.7b.json').read_text())
     cfg.update(content_width=16, content_vectors=2, key_width=8, reader_heads=2,
                injection_indices=[0, 1], block_tokens=64, steps=2, validation_every=1,
-               validation_questions=2, questions_per_step=3, max_new_tokens=1)
+               validation_questions=2, questions_per_step=3, max_new_tokens=1, progress_questions=2, top_k=2)
     return cfg
 
 
@@ -123,7 +123,7 @@ def fixture_data(tmp_path):
             rows.append(dict(rows[0],id='duplicate-question',context_id='duplicate-passage'))
         (raw/(split+'.jsonl')).write_text(''.join(json.dumps(r)+'\n' for r in rows))
     output=tmp_path/'data'
-    manifest=prepare(raw,output,size=4)
+    manifest=prepare(raw,output,size=4,validation_fraction=.25)
     return output,manifest
 
 
@@ -184,3 +184,62 @@ def test_train_bank_evaluate_and_stale_index(tmp_path,monkeypatch):
         stream.write(b'changed')
     with pytest.raises(ValueError,match='Stale'):
         bank.load_bank(build_args.output,cp,data)
+
+
+def test_progress_pauses_resumes_and_preserves_training_sequence(tmp_path,monkeypatch):
+    data,_=fixture_data(tmp_path)
+    monkeypatch.setattr(run,'load_model',tiny)
+    cfg=config();cfg.update(steps=4,progress_every=2,validation_every=1)
+    cfg_path=tmp_path/'config.json';cfg_path.write_text(json.dumps(cfg))
+    out=tmp_path/'paused'
+    args=Namespace(data_dir=data,output=out,config=cfg_path,device='cpu',resume=None)
+    run.train(args)
+    assert torch.load(out/'last.pt',weights_only=True)['step']==2
+    assert not (out/'step-000004.pt').exists()
+    snapshot=(out/'step-000002.pt').read_bytes()
+    report2=json.loads((out/'progress-000002.json').read_text())
+    assert report2['passages']==3
+    assert report2['questions']==2
+    assert all(v['count']==2 for v in report2['metrics'].values())
+    assert set(report2['metrics'])=={'retrieved','oracle','null','foreign','oracle_text'}
+    assert report2['scope']=='exact search over all validation passages'
+    args.resume=out/'last.pt'
+    run.train(args)
+    assert torch.load(out/'last.pt',weights_only=True)['step']==4
+    assert (out/'step-000002.pt').read_bytes()==snapshot
+    report4=json.loads((out/'progress-000004.json').read_text())
+    assert report2['question_ids']==report4['question_ids']
+    assert report4['change_since_previous']['previous_step']==2
+    assert 'oracle_answer_ce' in report4
+    rows=[json.loads(l) for l in (out/'train.jsonl').read_text().splitlines()]
+    assert [r['step'] for r in rows]==[1,2,3,4]
+    # Reviews/resume must not change the training RNG sequence or final weights.
+    cfg['progress_every']=4;cfg_path.write_text(json.dumps(cfg))
+    other=tmp_path/'continuous'
+    run.train(Namespace(data_dir=data,output=other,config=cfg_path,device='cpu',resume=None))
+    paused=torch.load(out/'last.pt',weights_only=True)['model_state']
+    continuous=torch.load(other/'last.pt',weights_only=True)['model_state']
+    for key in paused:
+        torch.testing.assert_close(paused[key],continuous[key],rtol=0,atol=0)
+
+
+def test_interrupted_review_retried_before_training(tmp_path,monkeypatch):
+    data,_=fixture_data(tmp_path)
+    monkeypatch.setattr(run,'load_model',tiny)
+    cfg=config();cfg.update(steps=4,progress_every=2)
+    cfg_path=tmp_path/'config.json';cfg_path.write_text(json.dumps(cfg))
+    out=tmp_path/'train'
+    args=Namespace(data_dir=data,output=out,config=cfg_path,device='cpu',resume=None)
+    real_review=run.review
+    def fail_review(*args):
+        raise RuntimeError('interrupted diagnostic')
+    monkeypatch.setattr(run,'review',fail_review)
+    with pytest.raises(RuntimeError,match='interrupted diagnostic'):
+        run.train(args)
+    assert torch.load(out/'last.pt',weights_only=True)['step']==2
+    monkeypatch.setattr(run,'review',real_review)
+    args.resume=out/'last.pt'
+    run.train(args)
+    assert (out/'progress-000002.json').exists()
+    assert torch.load(out/'last.pt',weights_only=True)['step']==2
+    assert not (out/'step-000004.pt').exists()

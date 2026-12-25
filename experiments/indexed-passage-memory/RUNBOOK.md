@@ -69,7 +69,7 @@ import json
 from pathlib import Path
 p = Path('experiments/indexed-passage-memory/qwen3-1.7b.json')
 cfg = json.loads(p.read_text())
-cfg.update(steps=2, validation_every=1, validation_questions=2)
+cfg.update(steps=2, validation_every=1, validation_questions=2, progress_questions=2)
 out = Path('runs/indexed-passage-memory/smoke-config.json')
 with out.open('x') as stream:
     json.dump(cfg, stream, indent=2)
@@ -79,9 +79,13 @@ PY
   --output runs/indexed-passage-memory/train-smoke
 ```
 
-The default pilot uses 10,000 steps, with four questions per step and validation
-every 100 steps. This is a training budget, not a guarantee of convergence.
-Review the ceiling and smoke first, then monitor retrieval and reading progress.
+The total budget is 10,000 steps, with four questions per step and cheap
+validation every 100 steps. **Each invocation stops after the next 1,000-step
+review boundary**, even if the remaining budget is larger. It saves an immutable
+`step-001000.pt` (then `step-002000.pt`, etc.), runs the progress review, and exits.
+The final budget step is also reviewed, including a two-step smoke run.
+Review the ceiling and smoke first. There is no automatic continuation or
+rule that declares learning unsuccessful from one unchanged accuracy score.
 
 ```bash
 .venv/bin/python experiments/indexed-passage-memory/run.py \
@@ -91,7 +95,27 @@ Review the ceiling and smoke first, then monitor retrieval and reading progress.
 Inspect `train.jsonl`: answer loss, retrieval loss, gradient norm, oracle fraction,
 number of questions sharing the write, source hit@1/@k, and oracle answer CE.
 `best.pt` and `last.pt` include config, source hashes and dataset identity.
-Resume an interrupted run in its original directory:
+At each review inspect `progress-001000.json` (then `progress-002000.json`, etc.)
+and the corresponding `-predictions.jsonl`. The review uses the **same 128
+validation questions** each time (or all questions when fewer are available):
+
+- exact retrieval over all validation passages, with source hit@1/@k and loss;
+- oracle answer CE;
+- generated-answer correct/total/invalid counts for retrieved, oracle, null,
+  foreign memory, and original source text;
+- changes since the previous review, when one exists.
+
+This is a fixed monitoring sample, not the full validation/test score. No review
+question contributes training gradients. Foreign controls are deterministic and
+matched to the number of retrieved blocks; oracle can have a different size.
+The first review compares memory conditions and the earlier cheap validation
+logs; later reviews also compare the same metrics to the previous boundary.
+This review uses exact search to separate semantic retrieval from HNSW errors.
+The separate bank evaluation below still measures HNSW and full-split QA.
+
+If progress warrants another 1,000 steps, **explicitly resume** in the original
+directory with the following command. The same command also resumes an
+interrupted training run:
 
 ```bash
 .venv/bin/python experiments/indexed-passage-memory/run.py \
@@ -99,7 +123,11 @@ Resume an interrupted run in its original directory:
   --resume runs/indexed-passage-memory/train-learned-128/last.pt
 ```
 
-Resume restores the saved config and RNG states; it does not extend the budget.
+Resume restores the saved config and RNG states; it does not extend the total
+10,000-step budget. A review does not modify weights or the training random
+sequence. If a review itself fails, resume retries it and exits for inspection
+before any further training. Old checkpoints without review settings receive
+the defaults (`progress_every: 1000`, `progress_questions: 128`).
 The only search representation is a separately learned key (`key_width: 128`).
 The content writer still produces eight vectors of width 1024 for reading.
 There is no mean-content search or key-mode switch. Checkpoint format v3 rejects

@@ -157,3 +157,9 @@ See [RUNBOOK.md](RUNBOOK.md) for executable commands. CPU toy tests exercise lea
 search, separate search/content gradients, index persistence, split integrity and a complete tiny
 train/build/evaluate path. These software tests do not establish learned QA
 quality. No Qwen training result is reported here.
+
+Answer accuracy uses a shared leading-option scorer: `A. explanation` selects A,
+while exact letter-only compliance is reported separately (`strict_correct`,
+`invalid`, `unparsed`). All baseline, bank and progress conditions use this rule.
+Training still targets the letter plus EOS; its losses are unchanged. Reports
+record the scoring version so a scoring change is not mistaken for learning.

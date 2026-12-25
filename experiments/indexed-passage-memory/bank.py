@@ -14,6 +14,7 @@ from model import generate
 from prepare import read_split, digest, dump
 from run import load_model, validate, provenance
 from paths import DEFAULT_DATA
+from scoring import score_answer, empty_counts, count_answer
 
 FORMAT = 'indexed-passage-bank-3'
 
@@ -100,9 +101,7 @@ def load_bank(directory,checkpoint,data_dir):
 
 def answer_record(model,tok,q,memory,source=None):
     text=generate(model,tok,q['question'],memory,source)
-    normalized=text.strip().upper()
-    return dict(prediction=text,correct=normalized==q['answers'][0],
-                valid=normalized in ('A','B','C','D'))
+    return score_answer(text,q['answers'][0])
 
 
 @torch.no_grad()
@@ -116,15 +115,15 @@ def baseline(args):
     args.output.mkdir(parents=True,exist_ok=False)
     model,tok=load_model(cfg,args.device)
     model.eval()
-    totals=defaultdict(lambda:dict(count=0,correct=0,invalid=0))
+    totals=defaultdict(empty_counts)
     try:
         with (args.output/'predictions.jsonl').open('w',buffering=1) as stream:
             for q in qs[:args.limit_questions or None]:
                 for condition,source in [('oracle_text',passages[q['owner']]),('no_source',None)]:
                     result=answer_record(model,tok,q,None,source)
-                    row=dict(question_id=q['id'],condition=condition,**result)
+                    row=dict(question_id=q['id'],condition=condition,target=q['answers'][0],**result)
                     stream.write(json.dumps(row)+'\n')
-                    stat=totals[condition];stat['count']+=1;stat['correct']+=result['correct'];stat['invalid']+=not result['valid']
+                    count_answer(totals[condition],result)
         dump(args.output/'report.json',dict(**provenance(args,cfg),split=args.split,
             question_set=args.question_set,metrics=dict(totals),complete=True))
     finally:
@@ -147,7 +146,7 @@ def evaluate(args):
     qs=bank['questions'][:args.limit_questions or None]
     if not qs:
         raise ValueError('Empty evaluation')
-    totals=defaultdict(lambda:dict(count=0,correct=0,invalid=0))
+    totals=defaultdict(empty_counts)
     hits=defaultdict(float);timings=defaultdict(list)
     try:
         with (args.output/'predictions.jsonl').open('w',buffering=1) as stream, (args.output/'retrieval.jsonl').open('w',buffering=1) as search_log:
@@ -182,7 +181,7 @@ def evaluate(args):
                         torch.cuda.synchronize()
                     elapsed=time.perf_counter()-start
                     timings[condition+'_answer_seconds'].append(elapsed)
-                    stat=totals[condition];stat['count']+=1;stat['correct']+=result['correct'];stat['invalid']+=not result['valid']
+                    count_answer(totals[condition],result)
                     stream.write(json.dumps(dict(question_id=q['id'],condition=condition,selected_records=ids,
                         target=q['answers'][0],read_vectors=len(ids)*model.settings['content_vectors'],
                         **result))+'\n')

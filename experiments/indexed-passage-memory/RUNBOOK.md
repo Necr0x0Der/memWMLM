@@ -79,7 +79,7 @@ Start with 32 questions as a smoke check, not a reportable result:
   --output runs/indexed-passage-memory/text-smoke
 ```
 
-Inspect `report.json` and `predictions.jsonl`, including invalid answer letters.
+Inspect `report.json` and `predictions.jsonl`, including answer-format violations.
 For the complete 896-question validation use `--limit-questions 0` and a new
 output directory. Both correct-text and no-source conditions use the same
 frozen Qwen and questions. A low correct-text score is a reason to diagnose before a
@@ -288,8 +288,10 @@ train-probe and test scores into one comparison.
 
 | Field or term | Meaning |
 |---|---|
-| `correct` / `count` | Correct answer letters out of all evaluated questions; divide to obtain accuracy |
-| `invalid` | Responses that are not exactly one of A, B, C or D after normalization |
+| `correct` / `count` | Correct leading answer letters out of all evaluated questions; explanations after the letter are allowed for this score |
+| `strict_correct` | Correct responses containing only the target letter, without explanations |
+| `invalid` | Format violations: response is not exactly one of A, B, C or D; it may still select the correct option |
+| `unparsed` | Responses from which no leading option could be extracted; these count as incorrect |
 | Answer CE / answer loss | Error on the correct answer tokens; lower is better, but this is not the number of wrong answers |
 | Retrieval loss | Error used to teach keys and queries to retrieve the source passage; lower is better |
 | Source hit@1 | Fraction of questions whose nearest block belongs to the correct passage |
@@ -310,3 +312,25 @@ validation-loss trend. The script does not make an automatic continue/stop
 judgment. Resume only if the evidence supports another interval; otherwise
 investigate the bottleneck. Use full validation to check uncertain findings,
 and keep the test set for the final evaluation.
+
+### Answer scoring and training are separate
+
+`scoring_version: leading-option-v1` extracts A-D only from the beginning of the
+trimmed response, case-insensitively. The letter must be followed by the end of
+the response, whitespace, a period or a closing parenthesis. For example,
+`A. one hour`, `A)` and `A` all select A. `Apple`, `AB` and `The answer is A` do
+not match; the scorer does not search arbitrary explanation text for letters.
+The first leading option is treated as the selection, even if an explanation
+follows. `correct` measures this selection; `invalid` separately counts violations
+of the requested letter-only format. They can both increase on the same response.
+
+This changes evaluation only. The training target remains the correct letter
+followed by EOS; answer cross-entropy, retrieval loss, gradients and loss-based
+checkpoint selection are unchanged. The model still learns to output only the
+letter. The reported accuracy, memory-control differences and decisions about
+continuing training can change because they now measure the selected option.
+
+Old reports use strict scoring and must not be compared directly to new accuracy
+counts. Preserve them and rescore saved predictions into a separate directory.
+Progress reports omit accuracy deltas when the previous report has a different
+scoring version, while still comparing unchanged loss/retrieval metrics.

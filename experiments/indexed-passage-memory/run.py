@@ -13,6 +13,7 @@ from model import PassageMemory, answer_loss, retrieval_loss
 from prepare import digest, read_split
 from paths import DEFAULT_DATA
 from progress import review
+from scoring import SCORING_VERSION
 
 
 def load_model(config, device):
@@ -87,9 +88,9 @@ def validation(model, tokenizer, data, pairs):
 
 def provenance(args, config):
     commit = subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
-    return dict(config=config, manifest_sha256=digest(args.data_dir / 'manifest.json'), git_commit=commit,
+    return dict(config=config, scoring_version=SCORING_VERSION, manifest_sha256=digest(args.data_dir / 'manifest.json'), git_commit=commit,
         torch_version=str(torch.__version__), source_hashes={name: digest(Path(__file__).with_name(name))
-        for name in ['run.py', 'model.py', 'prepare.py', 'index.py', 'bank.py', 'paths.py', 'progress.py']})
+        for name in ['run.py', 'model.py', 'prepare.py', 'index.py', 'bank.py', 'paths.py', 'progress.py', 'scoring.py']})
 
 
 def train(args):

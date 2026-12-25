@@ -187,6 +187,8 @@ def test_train_bank_evaluate_and_stale_index(tmp_path,monkeypatch):
 
 
 def test_progress_pauses_resumes_and_preserves_training_sequence(tmp_path,monkeypatch):
+    import progress
+    monkeypatch.setattr(progress,'generate',lambda *args:'A. explanation')
     data,_=fixture_data(tmp_path)
     monkeypatch.setattr(run,'load_model',tiny)
     cfg=config();cfg.update(steps=4,progress_every=2,validation_every=1)
@@ -200,7 +202,8 @@ def test_progress_pauses_resumes_and_preserves_training_sequence(tmp_path,monkey
     report2=json.loads((out/'progress-000002.json').read_text())
     assert report2['passages']==3
     assert report2['questions']==2
-    assert all(v['count']==2 for v in report2['metrics'].values())
+    assert all(v['count']==2 and v['correct']==2 and v['strict_correct']==0 and v['invalid']==2
+               for v in report2['metrics'].values())
     assert set(report2['metrics'])=={'retrieved','oracle','null','foreign','oracle_text'}
     assert report2['scope']=='exact search over all validation passages'
     args.resume=out/'last.pt'
@@ -209,6 +212,7 @@ def test_progress_pauses_resumes_and_preserves_training_sequence(tmp_path,monkey
     assert (out/'step-000002.pt').read_bytes()==snapshot
     report4=json.loads((out/'progress-000004.json').read_text())
     assert report2['question_ids']==report4['question_ids']
+    assert report4['scoring_version']=='leading-option-v1'
     assert report4['change_since_previous']['previous_step']==2
     assert 'oracle_answer_ce' in report4
     rows=[json.loads(l) for l in (out/'train.jsonl').read_text().splitlines()]
@@ -243,3 +247,40 @@ def test_interrupted_review_retried_before_training(tmp_path,monkeypatch):
     assert (out/'progress-000002.json').exists()
     assert torch.load(out/'last.pt',weights_only=True)['step']==2
     assert not (out/'step-000004.pt').exists()
+    # Old strict scores must not be interpreted as a change in model quality.
+    old_path=out/'progress-000002.json'
+    old_report=json.loads(old_path.read_text());old_report.pop('scoring_version')
+    old_path.write_text(json.dumps(old_report))
+    run.train(args)
+    new_report=json.loads((out/'progress-000004.json').read_text())
+    assert new_report['change_since_previous']['correct_answers'] is None
+    assert 'Scoring rules changed' in new_report['change_since_previous']['accuracy_comparison_note']
+
+
+@pytest.mark.parametrize('prediction,choice,correct,strict,valid', [
+    ('A','A',True,True,True),
+    (' a \n','A',True,True,True),
+    ('A. one hour','A',True,False,False),
+    ('A.','A',True,False,False),
+    ('A) mushrooms','A',True,False,False),
+    ('A\n\n</think>\n\nA','A',True,False,False),
+    ('B. one hour','B',False,False,False),
+    ('AB',None,False,False,False),
+    ('Apple',None,False,False,False),
+    ('The answer is A',None,False,False,False),
+    ('',None,False,False,False),
+])
+def test_leading_option_scoring(prediction,choice,correct,strict,valid):
+    from scoring import score_answer,empty_counts,count_answer
+    result=score_answer(prediction,'A')
+    assert result==dict(prediction=prediction,choice=choice,correct=correct,strict_correct=strict,valid=valid)
+    totals=empty_counts();count_answer(totals,result)
+    assert totals['correct']==int(correct)
+    assert totals['invalid']==int(not valid)
+    assert totals['unparsed']==int(choice is None)
+
+
+def test_bank_uses_shared_option_scoring(monkeypatch):
+    monkeypatch.setattr(bank,'generate',lambda *args:'A. one hour')
+    result=bank.answer_record(None,None,{'question':'When?', 'answers':['A']},None)
+    assert result['correct'] and not result['valid'] and not result['strict_correct']

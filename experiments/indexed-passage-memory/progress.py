@@ -6,6 +6,7 @@ import random
 import torch
 
 from model import answer_loss, generate, retrieval_loss
+from scoring import SCORING_VERSION, score_answer, empty_counts, count_answer
 
 
 @torch.no_grad()
@@ -23,7 +24,7 @@ def review(model, tokenizer, data, output, step):
     if not sample:
         raise ValueError('No validation questions for progress review')
     conditions = ('retrieved', 'oracle', 'null', 'foreign', 'oracle_text')
-    totals = {name:dict(count=0, correct=0, invalid=0) for name in conditions}
+    totals = {name:empty_counts() for name in conditions}
     retrieval = dict(hit_at_1=0, hit_at_k=0, loss=0.)
     rows = []
     oracle_ce = 0.
@@ -50,16 +51,12 @@ def review(model, tokenizer, data, output, step):
                 if name == 'oracle':
                     oracle_ce += float(answer_loss(model, tokenizer, q['question'], q['answers'][0], memory))
                 prediction = generate(model, tokenizer, q['question'], memory, source)
-                normalized = prediction.strip().upper()
-                correct = normalized == q['answers'][0]
-                stat = totals[name]
-                stat['count'] += 1
-                stat['correct'] += correct
-                stat['invalid'] += normalized not in ('A','B','C','D')
-                rows.append(dict(question_id=q['id'], condition=name, prediction=prediction,
-                    target=q['answers'][0], correct=correct, selected_records=indices,
+                result = score_answer(prediction, q['answers'][0])
+                count_answer(totals[name], result)
+                rows.append(dict(question_id=q['id'], condition=name, **result,
+                    target=q['answers'][0], selected_records=indices,
                     read_vectors=len(indices)*settings['content_vectors']))
-        report = dict(step=step, split='validation', scope='exact search over all validation passages',
+        report = dict(step=step, scoring_version=SCORING_VERSION, split='validation', scope='exact search over all validation passages',
             passages=len(paragraphs), records=len(owners), questions=len(sample),
             question_ids=[q['id'] for q in sample], metrics=totals, oracle_answer_ce=oracle_ce/len(sample),
             retrieval={key:value/len(sample) for key,value in retrieval.items()},
@@ -77,7 +74,11 @@ def review(model, tokenizer, data, output, step):
                 previous_step=previous['step'],
                 oracle_answer_ce=report['oracle_answer_ce']-previous['oracle_answer_ce'],
                 retrieval={k:report['retrieval'][k]-previous['retrieval'][k] for k in retrieval},
-                correct_answers={k:totals[k]['correct']-previous['metrics'][k]['correct'] for k in conditions})
+                correct_answers=({k:totals[k]['correct']-previous['metrics'][k]['correct'] for k in conditions}
+                                 if previous.get('scoring_version') == SCORING_VERSION else None))
+            if previous.get('scoring_version') != SCORING_VERSION:
+                report['change_since_previous']['accuracy_comparison_note'] = (
+                    'Scoring rules changed; do not compare answer counts until the older predictions are rescored.')
         predictions = output/f'progress-{step:06d}-predictions.jsonl'
         with predictions.open('w') as stream:
             for row in rows:

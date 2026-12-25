@@ -12,7 +12,7 @@ from transformers import Qwen3Config, Qwen3ForCausalLM
 import bank
 import run
 from index import SearchIndex
-from model import AddressMemory, answer_loss, retrieval_loss, generate
+from model import PassageMemory, answer_loss, retrieval_loss, generate
 from prepare import prepare, read_split
 
 
@@ -29,7 +29,7 @@ class Tokenizer:
 
 def config():
     cfg = json.loads(Path(__file__).with_name('qwen3-1.7b.json').read_text())
-    cfg.update(content_width=16, content_vectors=2, address_width=8, reader_heads=2,
+    cfg.update(content_width=16, content_vectors=2, reader_heads=2,
                injection_indices=[0, 1], block_tokens=64, steps=2, validation_every=1,
                validation_questions=2, questions_per_step=3, max_new_tokens=1)
     return cfg
@@ -42,23 +42,25 @@ def tiny(cfg=None, device='cpu'):
         qwen = Qwen3ForCausalLM(Qwen3Config(vocab_size=258, hidden_size=32,
             intermediate_size=48, num_hidden_layers=2, num_attention_heads=4,
             num_key_value_heads=2, head_dim=8, eos_token_id=1, pad_token_id=0))
-    return AddressMemory(qwen, cfg or config()), Tokenizer()
+    return PassageMemory(qwen, cfg or config()), Tokenizer()
 
 
-@pytest.mark.parametrize('mode', ['learned', 'content_mean'])
-def test_gradients_and_multicell_reading(mode):
-    cfg=config(); cfg['key_mode']=mode
+def test_gradients_and_multicell_reading():
+    cfg=config()
     model,tok=tiny(cfg)
     try:
         content, keys, owners, _=model.write(tok,['Anna carried mushrooms.', 'Boris carried nuts.'])
         assert content.shape == (2,2,16)
-        assert keys.shape == (2,8 if mode=='learned' else 16)
+        assert keys.shape == (2,16)
+        expected = torch.nn.functional.normalize(content.float().mean(1), dim=-1).to(torch.bfloat16)
+        torch.testing.assert_close(keys, expected)
+        assert not hasattr(model, 'address')
         memory=model.memory(content,[0,1])
         assert memory.values.shape==(1,4,16)
         scores=model.scores(model.query(tok,'What did Anna carry?'),keys)
         loss=retrieval_loss(scores,torch.tensor([0]))+answer_loss(model,tok,'What did Anna carry?','A',memory)
         loss.backward()
-        for module in [model.writer,model.question,model.readers]+([model.address] if mode=='learned' else []):
+        for module in [model.writer,model.question,model.readers]:
             assert any(p.grad is not None and p.grad.abs().sum()>0 for p in module.parameters())
         assert all(p.grad is None for p in model.qwen.parameters())
         assert model._active_memory is None
@@ -149,11 +151,11 @@ def test_train_bank_evaluate_and_stale_index(tmp_path,monkeypatch):
     rows=[json.loads(l) for l in (train_dir/'train.jsonl').read_text().splitlines()]
     assert len(rows)==2 and all(r['questions']==3 for r in rows)
     loaded=torch.load(cp,weights_only=True)
-    assert any(k.startswith('address.') for k in loaded['model_state'])
+    assert not any(k.startswith('address.') for k in loaded['model_state'])
     build_args=Namespace(data_dir=data,output=tmp_path/'bank',checkpoint=cp,device='cpu',split='test',question_set='regular')
     bank.build(build_args)
     stored,meta=bank.load_bank(build_args.output,cp,data)
-    assert meta['search_width']==8
+    assert meta['search_width']==16
     assert len(set(stored['owners']))==3
     eval_args=Namespace(data_dir=data,checkpoint=cp,bank=build_args.output,output=tmp_path/'eval',
         device='cpu',conditions='hnsw,exact,oracle,null,shuffled,oracle_text',ef_search=100,top_k=2,limit_questions=2)

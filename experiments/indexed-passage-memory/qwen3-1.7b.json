@@ -4,10 +4,13 @@
   "dtype": "bfloat16",
   "content_width": 1024,
   "content_vectors": 8,
-  "key_mode": "learned",
-  "address_width": 128,
   "reader_heads": 8,
-  "injection_indices": [0, 1, 2, 3],
+  "injection_indices": [
+    0,
+    1,
+    2,
+    3
+  ],
   "gate_bias": -2.0,
   "block_tokens": 128,
   "top_k": 4,

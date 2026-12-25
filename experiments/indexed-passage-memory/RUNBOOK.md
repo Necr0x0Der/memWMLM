@@ -73,7 +73,7 @@ assertion that 1,000 steps are enough. Review the ceiling and smoke first.
 ```bash
 .venv/bin/python experiments/indexed-passage-memory/run.py \
   --data-dir runs/indexed-passage-memory/quail-data \
-  --output runs/indexed-passage-memory/train-learned-128
+  --output runs/indexed-passage-memory/train-content-mean
 ```
 
 Inspect `train.jsonl`: answer loss, retrieval loss, gradient norm, oracle fraction,
@@ -84,23 +84,22 @@ Resume an interrupted run in its original directory:
 ```bash
 .venv/bin/python experiments/indexed-passage-memory/run.py \
   --data-dir runs/indexed-passage-memory/quail-data \
-  --output runs/indexed-passage-memory/train-learned-128 \
-  --resume runs/indexed-passage-memory/train-learned-128/last.pt
+  --output runs/indexed-passage-memory/train-content-mean \
+  --resume runs/indexed-passage-memory/train-content-mean/last.pt
 ```
 
 Resume restores the saved config and RNG states; it does not extend the budget.
-Training from scratch with `key_mode: "content_mean"` in a copied config and a
-new output path tests the no-separate-key-pooler alternative. It still learns a
-question encoder and content writer; its index width is 1024. Use the same seed,
-splits, training steps and controls. Never reuse the learned-key bank/checkpoint
-for that configuration.
+The only search representation is the normalized mean of the eight content
+vectors (width 1024). There is no key-mode switch or separate key pooler.
+Checkpoint format v2 rejects checkpoints from the earlier two-mode version;
+start a fresh run and rebuild its bank.
 
 ## 4. Freeze memory and build both indexes
 
 ```bash
 .venv/bin/python experiments/indexed-passage-memory/bank.py build \
   --data-dir runs/indexed-passage-memory/quail-data --split validation \
-  --checkpoint runs/indexed-passage-memory/train-learned-128/best.pt \
+  --checkpoint runs/indexed-passage-memory/train-content-mean/best.pt \
   --output runs/indexed-passage-memory/bank-validation-best
 ```
 
@@ -114,7 +113,7 @@ checkpoint hash. To evaluate `last.pt`, build a separate bank from it.
 ```bash
 .venv/bin/python experiments/indexed-passage-memory/bank.py evaluate \
   --data-dir runs/indexed-passage-memory/quail-data \
-  --checkpoint runs/indexed-passage-memory/train-learned-128/best.pt \
+  --checkpoint runs/indexed-passage-memory/train-content-mean/best.pt \
   --bank runs/indexed-passage-memory/bank-validation-best \
   --limit-questions 32 \
   --output runs/indexed-passage-memory/eval-validation-smoke
@@ -139,11 +138,11 @@ on test results.
 .venv/bin/python experiments/indexed-passage-memory/bank.py build \
   --data-dir runs/indexed-passage-memory/quail-data \
   --split train --question-set probe \
-  --checkpoint runs/indexed-passage-memory/train-learned-128/best.pt \
+  --checkpoint runs/indexed-passage-memory/train-content-mean/best.pt \
   --output runs/indexed-passage-memory/bank-train-probe
 .venv/bin/python experiments/indexed-passage-memory/bank.py evaluate \
   --data-dir runs/indexed-passage-memory/quail-data \
-  --checkpoint runs/indexed-passage-memory/train-learned-128/best.pt \
+  --checkpoint runs/indexed-passage-memory/train-content-mean/best.pt \
   --bank runs/indexed-passage-memory/bank-train-probe \
   --output runs/indexed-passage-memory/eval-train-probe
 ```

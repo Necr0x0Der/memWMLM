@@ -1,4 +1,4 @@
-"""Block content writer from #26, with optional compact search representations."""
+"""Block content writer from #26, with mean-content search representations."""
 import math
 import torch
 from torch import nn
@@ -24,24 +24,21 @@ class Pool(nn.Module):
         return self.norm(output)[0]
 
 
-class AddressMemory(FrozenQwenWithMemory):
+class PassageMemory(FrozenQwenWithMemory):
     def __init__(self, qwen, config):
         super().__init__(qwen, MemoryQwenConfig(memory_width=config['content_width'],
             writer_heads=config['reader_heads'], reader_heads=config['reader_heads'],
             injection_indices=tuple(config['injection_indices']), gate_bias_init=config['gate_bias']))
         hidden = qwen.config.hidden_size
         self.writer = Pool(hidden, config['content_width'], config['content_vectors'], config['reader_heads']).to(self.device)
-        self.address = (Pool(hidden, config['address_width'], 1, 1).to(self.device)
-                        if config['key_mode'] == 'learned' else None)
-        search_width = config['address_width'] if self.address is not None else config['content_width']
-        self.question = Pool(hidden, search_width, 1, 1).to(self.device)
+        self.question = Pool(hidden, config['content_width'], 1, 1).to(self.device)
         self.readers.float()
         self.settings = config
 
     def train(self, mode=True):
         # Do not toggle the frozen backbone into train mode (optional Hub kernels).
         self.training = mode
-        for module in (self.writer, self.address, self.question, self.readers):
+        for module in (self.writer, self.question, self.readers):
             if module is not None:
                 module.train(mode)
         return self
@@ -76,7 +73,7 @@ class AddressMemory(FrozenQwenWithMemory):
                 # Quantize the actual runtime store; cast remains differentiable.
                 content = self.writer(hidden).to(torch.bfloat16)
                 contents.append(content)
-                key = self.address(hidden)[0] if self.address is not None else content.float().mean(0)
+                key = content.float().mean(0)
                 keys.append(F.normalize(key, dim=-1).to(torch.bfloat16))
                 owners.append(owner)
                 source_tokens.append(block)

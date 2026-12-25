@@ -14,7 +14,7 @@ from model import generate
 from prepare import read_split, digest, dump
 from run import load_model, validate, provenance
 
-FORMAT = 'indexed-passage-bank-1'
+FORMAT = 'indexed-passage-bank-2'
 
 
 def flatten(data, question_set='questions'):
@@ -29,7 +29,7 @@ def flatten(data, question_set='questions'):
 
 def checkpoint_model(args):
     cp = torch.load(args.checkpoint, map_location='cpu', weights_only=True)
-    if cp.get('format') != 'indexed-passage-memory-1':
+    if cp.get('format') != 'indexed-passage-memory-2':
         raise ValueError('Expected new indexed-passage checkpoint')
     if cp['manifest_sha256'] != digest(args.data_dir/'manifest.json'):
         raise ValueError('Checkpoint/data mismatch')

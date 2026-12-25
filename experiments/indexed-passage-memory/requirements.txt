@@ -1,0 +1,2 @@
+# In addition to the repository's existing dependencies.
+faiss-cpu>=1.12,<2

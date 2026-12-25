@@ -197,6 +197,7 @@ cython_debug/
 .abstra/
 
 # Local experiment outputs and downloaded artifacts
+datasets/indexed-passage-memory/quail-raw/
 runs/*
 !runs/.gitkeep
 artifacts/*

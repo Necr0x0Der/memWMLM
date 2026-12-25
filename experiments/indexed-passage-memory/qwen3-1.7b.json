@@ -28,5 +28,6 @@
   "hnsw_m": 32,
   "ef_construction": 200,
   "ef_search": 64,
-  "index_threads": 1
+  "index_threads": 1,
+  "key_width": 128
 }

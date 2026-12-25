@@ -30,10 +30,10 @@ This is an extension of earlier work, not a new compression architecture:
 1. Frozen Qwen3-1.7B encodes each block of at most 128 tokens independently.
 2. A trainable attention writer creates **8 content vectors of width 1024** per
    block. The writer sees text only, never questions, answer letters, or labels.
-3. The normalized mean of those eight content vectors is the **1024-dimensional
-   search vector for the block**. No separate key pooler is trained or stored.
-   A trainable question pooler maps the question plus answer options to the same
-   1024-dimensional space. Similarity is inner product of normalized vectors.
+3. A separate trainable attention pooler creates **one 128-dimensional search
+   key per block**, directly from its frozen Qwen token states. A trainable
+   question pooler maps the question plus answer options to the same
+   128-dimensional space. Similarity is inner product of normalized vectors.
 4. Exact search during training, or HNSW at inference, selects top-4 blocks.
 5. All 32 content vectors from these blocks are concatenated. Four trainable
    readers after Qwen blocks 0–3 use multihead cross-attention over them. Thus
@@ -42,14 +42,15 @@ This is an extension of earlier work, not a new compression architecture:
    weights depend on the current hidden state, head and layer; retrieval scores
    are not imposed as the reader's weights.
 6. Frozen Qwen generates one answer letter. Training updates the content writer,
-   question pooler and readers, not Qwen.
+   key/question poolers and readers, not Qwen.
 
-The reader's internal K/V projections are different from the mean-content search
-vector. There are no entity/relation addresses or separately learned keys.
-HNSW still needs comparable vectors for stored items and queries. Retrieval loss
-trains the question pooler and, through the mean, the content writer. Thus the
-content must support both search and reading; an index alone does not make
-arbitrary content vectors semantically searchable. Search width is 1024.
+The reader's internal K/V projections are different from the compact search key.
+There are no entity/relation addresses. HNSW needs comparable keys and queries;
+retrieval loss trains their two poolers. Answer loss trains the content writer
+and readers. Both source poolers see the same frozen token states, but have
+separate parameters. Hard top-k selection does not pass answer gradients to
+the key/query poolers. Content is not averaged for search. The only supported
+search representation is the learned key, with width 128 by default.
 
 Four questions from the same passage share one memory write per training step.
 Other passages in the group provide negatives. The search objective maximizes
@@ -143,7 +144,7 @@ file is not a minimal deployment store. Index-only compression does not reduce
 the 8x1024 content storage. Full-paragraph consistency across independently
 encoded blocks is not guaranteed.
 
-See [RUNBOOK.md](RUNBOOK.md) for executable commands. CPU toy tests exercise mean-content
-search, gradients, index persistence, split integrity and a complete tiny
+See [RUNBOOK.md](RUNBOOK.md) for executable commands. CPU toy tests exercise learned-key
+search, separate search/content gradients, index persistence, split integrity and a complete tiny
 train/build/evaluate path. These software tests do not establish learned QA
 quality. No Qwen training result is reported here.

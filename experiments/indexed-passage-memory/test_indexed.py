@@ -29,7 +29,7 @@ class Tokenizer:
 
 def config():
     cfg = json.loads(Path(__file__).with_name('qwen3-1.7b.json').read_text())
-    cfg.update(content_width=16, content_vectors=2, reader_heads=2,
+    cfg.update(content_width=16, content_vectors=2, key_width=8, reader_heads=2,
                injection_indices=[0, 1], block_tokens=64, steps=2, validation_every=1,
                validation_questions=2, questions_per_step=3, max_new_tokens=1)
     return cfg
@@ -51,16 +51,13 @@ def test_gradients_and_multicell_reading():
     try:
         content, keys, owners, _=model.write(tok,['Anna carried mushrooms.', 'Boris carried nuts.'])
         assert content.shape == (2,2,16)
-        assert keys.shape == (2,16)
-        expected = torch.nn.functional.normalize(content.float().mean(1), dim=-1).to(torch.bfloat16)
-        torch.testing.assert_close(keys, expected)
-        assert not hasattr(model, 'address')
+        assert keys.shape == (2,8)
         memory=model.memory(content,[0,1])
         assert memory.values.shape==(1,4,16)
         scores=model.scores(model.query(tok,'What did Anna carry?'),keys)
         loss=retrieval_loss(scores,torch.tensor([0]))+answer_loss(model,tok,'What did Anna carry?','A',memory)
         loss.backward()
-        for module in [model.writer,model.question,model.readers]:
+        for module in [model.writer,model.key_encoder,model.question,model.readers]:
             assert any(p.grad is not None and p.grad.abs().sum()>0 for p in module.parameters())
         assert all(p.grad is None for p in model.qwen.parameters())
         assert model._active_memory is None
@@ -70,6 +67,21 @@ def test_gradients_and_multicell_reading():
         assert not torch.allclose(r(h,memory),r(h,model.memory(content+torch.randn_like(content),[0,1])))
         generate(model,tok,'Question?',memory)
         assert model._active_memory is None
+    finally:
+        model.close()
+
+
+def test_search_loss_trains_keys_and_queries_independently_of_content():
+    model,tok=tiny()
+    try:
+        _,keys,_,_=model.write(tok,['Anna carried mushrooms.', 'Boris carried nuts.'])
+        scores=model.scores(model.query(tok,'What did Anna carry?'),keys)
+        retrieval_loss(scores,torch.tensor([0])).backward()
+        for module in (model.key_encoder,model.question):
+            assert any(p.grad is not None and p.grad.abs().sum()>0 for p in module.parameters())
+        assert all(p.grad is None for p in model.writer.parameters())
+        assert all(p.grad is None for p in model.readers.parameters())
+        assert all(p.grad is None for p in model.qwen.parameters())
     finally:
         model.close()
 
@@ -151,11 +163,11 @@ def test_train_bank_evaluate_and_stale_index(tmp_path,monkeypatch):
     rows=[json.loads(l) for l in (train_dir/'train.jsonl').read_text().splitlines()]
     assert len(rows)==2 and all(r['questions']==3 for r in rows)
     loaded=torch.load(cp,weights_only=True)
-    assert not any(k.startswith('address.') for k in loaded['model_state'])
+    assert any(k.startswith('key_encoder.') for k in loaded['model_state'])
     build_args=Namespace(data_dir=data,output=tmp_path/'bank',checkpoint=cp,device='cpu',split='test',question_set='regular')
     bank.build(build_args)
     stored,meta=bank.load_bank(build_args.output,cp,data)
-    assert meta['search_width']==16
+    assert meta['search_width']==8
     assert len(set(stored['owners']))==3
     eval_args=Namespace(data_dir=data,checkpoint=cp,bank=build_args.output,output=tmp_path/'eval',
         device='cpu',conditions='hnsw,exact,oracle,null,shuffled,oracle_text',ef_search=100,top_k=2,limit_questions=2)

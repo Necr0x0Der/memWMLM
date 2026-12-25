@@ -30,7 +30,7 @@ def save(path, payload):
 
 
 def validate(config):
-    for key in ['content_vectors', 'content_width', 'reader_heads',
+    for key in ['content_vectors', 'content_width', 'key_width', 'reader_heads',
                 'block_tokens', 'top_k', 'steps', 'validation_every', 'validation_questions',
                 'max_new_tokens', 'questions_per_step', 'retrieval_temperature', 'learning_rate',
                 'hnsw_m', 'ef_construction', 'ef_search', 'index_threads']:
@@ -94,7 +94,7 @@ def train(args):
     config = checkpoint['config'] if checkpoint else json.loads(args.config.read_text())
     validate(config)
     if checkpoint:
-        if checkpoint.get('format') != 'indexed-passage-memory-2':
+        if checkpoint.get('format') != 'indexed-passage-memory-3':
             raise ValueError('Incompatible checkpoint')
         if checkpoint['manifest_sha256'] != digest(args.data_dir / 'manifest.json'):
             raise ValueError('Resume dataset mismatch')
@@ -121,7 +121,7 @@ def train(args):
     validation_pairs = random.Random(config['seed']).sample(inventory(heldout),
                             min(config['validation_questions'], len(inventory(heldout))))
     meta = provenance(args, config)
-    meta['format'] = 'indexed-passage-memory-2'
+    meta['format'] = 'indexed-passage-memory-3'
     meta['validation_pairs'] = [[heldout[i]['id'], heldout[i]['questions'][j]['id']] for i, j in validation_pairs]
     meta['trainable_parameters'] = sum(p.numel() for p in model.parameters() if p.requires_grad)
     name = f'resume-{step}.json' if checkpoint else 'run.json'

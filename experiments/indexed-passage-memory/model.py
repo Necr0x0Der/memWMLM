@@ -1,4 +1,4 @@
-"""Block content writer from #26, with mean-content search representations."""
+"""Block content writer from #26, with separate learned search keys."""
 import math
 import torch
 from torch import nn
@@ -31,14 +31,15 @@ class PassageMemory(FrozenQwenWithMemory):
             injection_indices=tuple(config['injection_indices']), gate_bias_init=config['gate_bias']))
         hidden = qwen.config.hidden_size
         self.writer = Pool(hidden, config['content_width'], config['content_vectors'], config['reader_heads']).to(self.device)
-        self.question = Pool(hidden, config['content_width'], 1, 1).to(self.device)
+        self.key_encoder = Pool(hidden, config['key_width'], 1, 1).to(self.device)
+        self.question = Pool(hidden, config['key_width'], 1, 1).to(self.device)
         self.readers.float()
         self.settings = config
 
     def train(self, mode=True):
         # Do not toggle the frozen backbone into train mode (optional Hub kernels).
         self.training = mode
-        for module in (self.writer, self.question, self.readers):
+        for module in (self.writer, self.key_encoder, self.question, self.readers):
             if module is not None:
                 module.train(mode)
         return self
@@ -73,7 +74,7 @@ class PassageMemory(FrozenQwenWithMemory):
                 # Quantize the actual runtime store; cast remains differentiable.
                 content = self.writer(hidden).to(torch.bfloat16)
                 contents.append(content)
-                key = content.float().mean(0)
+                key = self.key_encoder(hidden)[0]
                 keys.append(F.normalize(key, dim=-1).to(torch.bfloat16))
                 owners.append(owner)
                 source_tokens.append(block)

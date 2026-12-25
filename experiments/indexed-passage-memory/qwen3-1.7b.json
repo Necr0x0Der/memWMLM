@@ -19,7 +19,7 @@
   "questions_per_step": 4,
   "oracle_warmup_steps": 100,
   "oracle_training_probability": 0.5,
-  "steps": 1000,
+  "steps": 10000,
   "learning_rate": 0.0001,
   "validation_every": 100,
   "validation_questions": 32,

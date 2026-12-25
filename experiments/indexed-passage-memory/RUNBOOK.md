@@ -79,8 +79,9 @@ PY
   --output runs/indexed-passage-memory/train-smoke
 ```
 
-The default pilot uses 1,000 steps. This is a bounded diagnostic budget, not an
-assertion that 1,000 steps are enough. Review the ceiling and smoke first.
+The default pilot uses 10,000 steps, with four questions per step and validation
+every 100 steps. This is a training budget, not a guarantee of convergence.
+Review the ceiling and smoke first, then monitor retrieval and reading progress.
 
 ```bash
 .venv/bin/python experiments/indexed-passage-memory/run.py \

@@ -17,7 +17,15 @@ Qwen3-1.7B must already be in the local Hugging Face cache at the revision in th
 config. The loader uses `local_files_only=True`. A CUDA device is required for
 practical full-size training; `--device cpu` is intended for diagnosis only.
 
-## 1. Environment and data
+## 1. Download and prepare the dataset
+
+**Purpose:** obtain passages with multiple questions and separate training data
+from questions used only for evaluation. This step does not train a model.
+
+`fetch_data.py` downloads QuAIL. `prepare.py` removes unanswerable questions,
+merges duplicate passages, creates the splits and holds out some questions on
+training passages. `pytest` checks the software on a tiny model; passing these
+tests does not mean Qwen has learned to use memory.
 
 The existing project environment supplies Torch, Transformers and memwmlm.
 The added index dependency is `faiss-cpu`; tested locally with version 1.16.0.
@@ -42,7 +50,25 @@ Data preparation has already been run in the current workspace. Reuse that
 prepared directory; do not run `prepare.py` over it. Raw data and runs are ignored
 by Git. The manifest records source revision, hashes, filtering and split counts.
 
-## 2. Establish the text ceiling
+## 2. Check Qwen answers with the original text
+
+**Purpose:** find out how well frozen Qwen answers these questions when it gets
+the correct passage directly in its prompt. No compression, memory reading or
+retrieval is involved. Nothing is trained in this step.
+
+The old name, "text ceiling", meant this reference score. It is not a guaranteed
+mathematical upper bound on what a trained system can achieve.
+
+The command evaluates the same questions in two conditions:
+
+| Report condition | What Qwen receives | Why we measure it |
+|---|---|---|
+| `oracle_text` | Question, answer options and the correct original passage | Can Qwen solve the task when the needed text is available? |
+| `no_source` | Question and answer options only | How much can it answer without the passage? |
+
+If correct text helps substantially, memory has useful information to preserve.
+If Qwen answers poorly even with correct text, inspect the prompt, examples and
+answer format before attributing failures to the memory architecture.
 
 Start with 32 questions as a smoke check, not a reportable result:
 
@@ -56,10 +82,19 @@ Start with 32 questions as a smoke check, not a reportable result:
 Inspect `report.json` and `predictions.jsonl`, including invalid answer letters.
 For the complete 896-question validation use `--limit-questions 0` and a new
 output directory. Both correct-text and no-source conditions use the same
-frozen Qwen and questions. A low text ceiling is a reason to diagnose before a
+frozen Qwen and questions. A low correct-text score is a reason to diagnose before a
 long training run.
 
-## 3. Smoke train, then a bounded pilot
+## 3. Check that training runs, then train in 1,000-step intervals
+
+**Purpose:** first verify that the training command works, then see whether
+search and reading improve on questions excluded from training.
+
+A "smoke" run is only two training steps: it checks execution, checkpoint saving
+and report generation. Its answer accuracy is not a useful learning result.
+The main run trains the content writer, key/query poolers and readers; Qwen
+stays frozen. It has a total budget of 10,000 steps, but pauses for review every
+1,000 steps. Reaching a pause does not mean the model has failed or succeeded.
 
 Create a separate two-step config without changing the main one:
 
@@ -84,7 +119,7 @@ validation every 100 steps. **Each invocation stops after the next 1,000-step
 review boundary**, even if the remaining budget is larger. It saves an immutable
 `step-001000.pt` (then `step-002000.pt`, etc.), runs the progress review, and exits.
 The final budget step is also reviewed, including a two-step smoke run.
-Review the ceiling and smoke first. There is no automatic continuation or
+Review the correct-text results and the two-step execution check first. There is no automatic continuation or
 rule that declares learning unsuccessful from one unchanged accuracy score.
 
 ```bash
@@ -133,7 +168,22 @@ The content writer still produces eight vectors of width 1024 for reading.
 There is no mean-content search or key-mode switch. Checkpoint format v3 rejects
 older checkpoints; start a fresh run and rebuild its bank.
 
-## 4. Freeze memory and build both indexes
+## 4. Create a saved memory bank and its search indexes
+
+**Purpose:** turn passages into reusable memory records using one saved model
+checkpoint. This is inference, not another training stage. "Freeze" means that
+the writer and other learned parameters do not change while building this bank.
+
+Each block produces eight content vectors and one search key. `bank.pt` stores
+the records and evaluation metadata. The two FAISS files organize the same
+keys: exact search checks all keys; HNSW uses an approximate graph search.
+Creating these files does not establish that the model answers correctly; the
+next section measures that.
+
+The commands below choose `best.pt`. It was selected by a validation loss proxy,
+not by proven memory use. For a particular review boundary, choose its saved
+`step-001000.pt` (or later checkpoint) instead, in both build and evaluate, and
+use a new bank/report directory. Every checkpoint needs its own matching bank.
 
 ```bash
 .venv/bin/python experiments/indexed-passage-memory/bank.py build \
@@ -147,7 +197,39 @@ This encodes all 56 validation passages and creates `bank.pt`, `hnsw.faiss`,
 and index construction are timed separately. Indexes are tied to the exact
 checkpoint hash. To evaluate `last.pt`, build a separate bank from it.
 
-## 5. Separate retrieval errors from reading errors
+## 5. Compare answer quality with different memory conditions
+
+**Purpose:** find out whether errors come from searching for the passage,
+reading its compressed contents, or the approximate index. This step generates
+answers without updating any model parameters.
+
+| Condition | Memory or text available to the model |
+|---|---|
+| `hnsw` | Content vectors from blocks selected by HNSW |
+| `exact` | Content vectors from blocks selected by exact key search |
+| `oracle` | All memory blocks of the correct passage; no search needed |
+| `null` | No memory and no passage text |
+| `shuffled` | Foreign memory blocks, matched to the number retrieved |
+| `oracle_text` | The correct original passage as text, without memory |
+
+"Oracle" here means we supply the correct source, **not the answer**. The
+`shuffled` control uses other passages, not just reordered copies of the same
+records. It is named `foreign` in the automatic 1,000-step progress reports.
+The progress report's `retrieved` condition uses exact search.
+
+Read the results as comparisons, not as automatic diagnoses:
+
+- Good correct-text answers but poor oracle-memory answers suggest a content
+  compression/reading problem, even before search is considered.
+- Good oracle-memory answers but poor exact-search answers suggest a retrieval
+  problem.
+- Good exact-search answers but worse HNSW answers suggest index approximation
+  is losing useful records.
+- Similar performance with actual, absent and foreign memory does not demonstrate
+  that the model uses the stored content.
+
+Oracle includes all blocks of the source passage, so its memory length may
+also differ from retrieved memory; this is one limit of the comparison.
 
 ```bash
 .venv/bin/python experiments/indexed-passage-memory/bank.py evaluate \
@@ -170,7 +252,20 @@ differs from the training top-k. Use distinct report directories. No index
 rebuild is required for these two search-time parameters. Do not select settings
 on test results.
 
-## 6. New questions on known passages, then unseen test passages
+## 6. Test new questions on familiar passages, then new passages
+
+**Purpose:** distinguish answering unseen questions about familiar content from
+using entirely new content. These are two different evaluations.
+
+The first command below builds memory for the 503 training passages, but selects
+only the 1,546 held-out questions. These questions never contributed training
+loss. The second command asks those questions using that bank. It checks whether
+the learned memory supports questions beyond the ones used to train it.
+
+After selecting settings on validation, evaluate the separate test passages.
+Those passages and their questions were not used for training or validation
+selection. This is the final check of transfer to new content, not a source of
+feedback for repeatedly choosing settings.
 
 ```bash
 .venv/bin/python experiments/indexed-passage-memory/bank.py build \
@@ -188,3 +283,30 @@ Once protocol/settings are fixed on validation, repeat build with `--split test`
 and a fresh bank path, then evaluate that bank with a fresh report path. All
 1,924 local test questions will run by default. Do not pool smoke, validation,
 train-probe and test scores into one comparison.
+
+## How to read the reports
+
+| Field or term | Meaning |
+|---|---|
+| `correct` / `count` | Correct answer letters out of all evaluated questions; divide to obtain accuracy |
+| `invalid` | Responses that are not exactly one of A, B, C or D after normalization |
+| Answer CE / answer loss | Error on the correct answer tokens; lower is better, but this is not the number of wrong answers |
+| Retrieval loss | Error used to teach keys and queries to retrieve the source passage; lower is better |
+| Source hit@1 | Fraction of questions whose nearest block belongs to the correct passage |
+| Source hit@k | Fraction whose selected blocks include at least one from the correct passage; k is four by default |
+| HNSW overlap with exact top-k | How closely HNSW reproduces exact key search; this alone says nothing about whether those keys identify the correct passage |
+| `retrieved_minus_null` / `retrieved_minus_foreign` | Answer accuracy with retrieved memory minus the corresponding control accuracy |
+| `change_since_previous` | Current progress metrics minus those at the previous review; negative loss changes and positive accuracy/hit changes are improvements |
+| Checkpoint | Saved trainable weights and training state, used to evaluate or resume without starting over |
+
+Training loss is measured on examples used to update the model. Validation loss
+and answers are measured on held-out examples with no updates. Both loss and
+answer accuracy matter: loss can improve before a generated answer changes,
+while lower training loss alone can reflect memorization. A small unchanged
+accuracy count is not enough to prove a plateau.
+
+After a 1,000-step pause, inspect the fixed-sample report and the preceding
+validation-loss trend. The script does not make an automatic continue/stop
+judgment. Resume only if the evidence supports another interval; otherwise
+investigate the bottleneck. Use full validation to check uncertain findings,
+and keep the test set for the final evaluation.

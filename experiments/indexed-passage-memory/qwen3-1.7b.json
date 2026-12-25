@@ -31,5 +31,8 @@
   "index_threads": 1,
   "key_width": 128,
   "progress_every": 1000,
-  "progress_questions": 128
+  "progress_questions": 128,
+  "early_stopping_patience": 3,
+  "early_stopping_loss_relative_delta": 0.01,
+  "early_stopping_score_delta": 0.01
 }

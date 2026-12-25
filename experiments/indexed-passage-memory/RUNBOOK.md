@@ -85,7 +85,7 @@ output directory. Both correct-text and no-source conditions use the same
 frozen Qwen and questions. A low correct-text score is a reason to diagnose before a
 long training run.
 
-## 3. Check that training runs, then train in 1,000-step intervals
+## 3. Check that training runs, then train with automatic progress checks
 
 **Purpose:** first verify that the training command works, then see whether
 search and reading improve on questions excluded from training.
@@ -93,8 +93,9 @@ search and reading improve on questions excluded from training.
 A "smoke" run is only two training steps: it checks execution, checkpoint saving
 and report generation. Its answer accuracy is not a useful learning result.
 The main run trains the content writer, key/query poolers and readers; Qwen
-stays frozen. It has a total budget of 10,000 steps, but pauses for review every
-1,000 steps. Reaching a pause does not mean the model has failed or succeeded.
+stays frozen. It has a total budget of 10,000 steps and reviews progress every
+1,000 steps. It continues automatically while there is progress; no manual
+restart is needed at each review.
 
 Create a separate two-step config without changing the main one:
 
@@ -115,12 +116,11 @@ PY
 ```
 
 The total budget is 10,000 steps, with four questions per step and cheap
-validation every 100 steps. **Each invocation stops after the next 1,000-step
-review boundary**, even if the remaining budget is larger. It saves an immutable
-`step-001000.pt` (then `step-002000.pt`, etc.), runs the progress review, and exits.
+validation every 100 steps. **Reviews do not pause training.** Every 1,000 steps
+it saves an immutable `step-001000.pt` (then `step-002000.pt`, etc.), runs the
+progress review, and automatically continues or stops using the rule below.
 The final budget step is also reviewed, including a two-step smoke run.
-Review the correct-text results and the two-step execution check first. There is no automatic continuation or
-rule that declares learning unsuccessful from one unchanged accuracy score.
+Review the correct-text results and the two-step execution check first.
 
 ```bash
 .venv/bin/python experiments/indexed-passage-memory/run.py \
@@ -148,9 +148,31 @@ logs; later reviews also compare the same metrics to the previous boundary.
 This review uses exact search to separate semantic retrieval from HNSW errors.
 The separate bank evaluation below still measures HNSW and full-split QA.
 
-If progress warrants another 1,000 steps, **explicitly resume** in the original
-directory with the following command. The same command also resumes an
-interrupted training run:
+**Automatic stopping rule:** the first review establishes a reference. Stop
+after three consecutive subsequent reviews with no meaningful improvement in
+any of these held-out metrics:
+
+- retrieval loss or oracle answer CE: decrease of at least 1% relative;
+- source hit@1/@k, oracle/retrieved answer accuracy, or retrieved accuracy minus
+  null/foreign accuracy: increase of at least 0.01 (one percentage point).
+
+Compare against each metric's best meaningful reference, not merely the previous
+review. Any qualifying improvement resets the counter to zero. Smaller changes
+can accumulate against the reference. On 128 questions, one extra correct answer
+is less than one percentage point and does not by itself reset patience.
+With completely flat metrics, reviews at 1,000/2,000/3,000/4,000 stop at 4,000.
+One unchanged review never stops the run. The parameters are
+`early_stopping_patience`, `early_stopping_loss_relative_delta` and
+`early_stopping_score_delta` in the config. This rule controls the budget; it
+does not certify that the model cannot improve later or that memory works.
+
+Read `training-status.json` for `continuing`, `early_stopped` or `completed`,
+the best metric values and the counter. `completed` means the step budget ended,
+not that the memory experiment succeeded. The existing `best.pt` selection by
+validation loss is unchanged; all review checkpoints are retained.
+
+Use the following command only after an interruption or to continue a run
+paused by the older code. It restores training and proceeds automatically:
 
 ```bash
 .venv/bin/python experiments/indexed-passage-memory/run.py \
@@ -160,9 +182,12 @@ interrupted training run:
 
 Resume restores the saved config and RNG states; it does not extend the total
 10,000-step budget. A review does not modify weights or the training random
-sequence. If a review itself fails, resume retries it and exits for inspection
-before any further training. Old checkpoints without review settings receive
-the defaults (`progress_every: 1000`, `progress_questions: 128`).
+sequence. If a review itself fails, resume retries it before another training
+step, then applies the stopping rule and continues if appropriate. Patience is
+rebuilt from saved reports, so resuming an early-stopped run does not bypass the
+stop. Old checkpoints receive the current default review/stopping settings when
+those fields are missing; they no longer pause at each review. A change of scoring
+version or question sample resets metric comparisons, not model weights.
 The only search representation is a separately learned key (`key_width: 128`).
 The content writer still produces eight vectors of width 1024 for reading.
 There is no mean-content search or key-mode switch. Checkpoint format v3 rejects
@@ -307,11 +332,10 @@ answer accuracy matter: loss can improve before a generated answer changes,
 while lower training loss alone can reflect memorization. A small unchanged
 accuracy count is not enough to prove a plateau.
 
-After a 1,000-step pause, inspect the fixed-sample report and the preceding
-validation-loss trend. The script does not make an automatic continue/stop
-judgment. Resume only if the evidence supports another interval; otherwise
-investigate the bottleneck. Use full validation to check uncertain findings,
-and keep the test set for the final evaluation.
+Every 1,000 steps, inspect the fixed-sample report and the preceding validation
+loss trend if desired; the run does not wait for manual approval. The automatic
+rule above decides whether to continue and records its reason. Use full
+validation to check uncertain findings and keep the test set for final evaluation.
 
 ### Answer scoring and training are separate
 

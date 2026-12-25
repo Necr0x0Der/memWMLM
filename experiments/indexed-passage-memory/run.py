@@ -14,6 +14,7 @@ from prepare import digest, read_split
 from paths import DEFAULT_DATA
 from progress import review
 from scoring import SCORING_VERSION
+from early_stopping import DEFAULTS as EARLY_STOP_DEFAULTS, decide
 
 
 def load_model(config, device):
@@ -40,6 +41,11 @@ def validate(config):
                 'progress_every', 'progress_questions']:
         if config[key] <= 0:
             raise ValueError(f'{key} must be positive')
+    if config.get('early_stopping_patience', 3) < 1:
+        raise ValueError('early_stopping_patience must be positive')
+    for key in ('early_stopping_loss_relative_delta', 'early_stopping_score_delta'):
+        if not 0 <= config.get(key, 0.01) < 1:
+            raise ValueError(f'{key} must be in [0, 1)')
     if config['content_width'] % config['reader_heads']:
         raise ValueError('content_width must be divisible by reader_heads')
     if config['dtype'] not in ['bfloat16', 'float32']:
@@ -90,7 +96,19 @@ def provenance(args, config):
     commit = subprocess.run(['git', 'rev-parse', 'HEAD'], capture_output=True, text=True, check=True).stdout.strip()
     return dict(config=config, scoring_version=SCORING_VERSION, manifest_sha256=digest(args.data_dir / 'manifest.json'), git_commit=commit,
         torch_version=str(torch.__version__), source_hashes={name: digest(Path(__file__).with_name(name))
-        for name in ['run.py', 'model.py', 'prepare.py', 'index.py', 'bank.py', 'paths.py', 'progress.py', 'scoring.py']})
+        for name in ['run.py', 'model.py', 'prepare.py', 'index.py', 'bank.py', 'paths.py', 'progress.py', 'scoring.py', 'early_stopping.py']})
+
+
+def progress_decision(output, step, config):
+    state = decide(output, step, config)
+    event = ('completed' if step >= config['steps'] else
+             'early_stopped' if state['stop'] else 'continuing')
+    status = dict(event=event, step=step, budget=config['steps'], early_stopping=state)
+    temporary = output/'training-status.tmp'
+    temporary.write_text(json.dumps(status, indent=2)+'\n')
+    temporary.replace(output/'training-status.json')
+    print(json.dumps(status), flush=True)
+    return event != 'continuing'
 
 
 def train(args):
@@ -98,6 +116,8 @@ def train(args):
     config = checkpoint['config'] if checkpoint else json.loads(args.config.read_text())
     config.setdefault('progress_every', 1000)
     config.setdefault('progress_questions', 128)
+    for key, value in EARLY_STOP_DEFAULTS.items():
+        config.setdefault(key, value)
     validate(config)
     if checkpoint:
         if checkpoint.get('format') != 'indexed-passage-memory-3':
@@ -134,14 +154,18 @@ def train(args):
     (args.output / name).write_text(json.dumps(meta, indent=2) + '\n')
     print(json.dumps(dict(event='initialized', training_questions=len(pairs), **meta)), flush=True)
     model.train()
-    # A failed/interrupted review is retried before any further training.
-    if checkpoint and checkpoint.get('review_due') and not (args.output / f'progress-{step:06d}.json').exists():
+    # Rebuild the stopping decision from saved reviews, including legacy paused
+    # runs. Retry an interrupted review before performing another optimizer step.
+    if checkpoint:
         try:
-            review(model, tokenizer, heldout, args.output, step)
-            print(json.dumps(dict(event='paused_for_review', step=step)), flush=True)
-        finally:
+            if checkpoint.get('review_due') and not (args.output / f'progress-{step:06d}.json').exists():
+                review(model, tokenizer, heldout, args.output, step)
+            if progress_decision(args.output, step, config):
+                model.close()
+                return
+        except BaseException:
             model.close()
-        return
+            raise
     with (args.output / 'train.jsonl').open('a') as log:
         for step in range(step + 1, config['steps'] + 1):
             i, j = random.choice(pairs)
@@ -202,11 +226,13 @@ def train(args):
             if review_due:
                 try:
                     review(model, tokenizer, heldout, args.output, step)
-                    event = 'completed' if step == config['steps'] else 'paused_for_review'
-                    print(json.dumps(dict(event=event, step=step, budget=config['steps'])), flush=True)
-                finally:
+                    if progress_decision(args.output, step, config):
+                        model.close()
+                        return
+                except BaseException:
                     model.close()
-                return
+                    raise
+
     model.close()
 
 

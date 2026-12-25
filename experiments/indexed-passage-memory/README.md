@@ -62,14 +62,27 @@ works. Other steps use only retrieved blocks. Validation logs oracle answer CE
 and source-passage hit@1/@k. `best.pt` minimizes oracle CE + retrieval loss;
 this is a training proxy, not a demonstration of memory use.
 
-The 10,000-step budget is split into review intervals: after every 1,000 steps,
-save a separate checkpoint, evaluate the same 128 held-out validation questions,
-and stop for inspection. Each review searches the whole validation corpus with
-exact scores, reports retrieval loss/hits and oracle answer CE, and generates
-answers with retrieved/oracle/null/foreign memory and original source text.
-It records changes from the previous review; it does not automatically decide
-whether learning has plateaued. Continue only via explicit resume. Cheap
-32-question group-level validation still runs every 100 steps. Monitoring
+The total budget is 10,000 steps. Every 1,000 steps, save a separate checkpoint
+and evaluate the same 128 held-out validation questions. Training then continues
+automatically unless three consecutive reviews show no meaningful improvement.
+The first review establishes a reference, so with flat metrics the earliest
+normal stop is step 4,000. Each review searches the whole validation corpus with
+exact scores and reports retrieval loss/hits, oracle answer CE and answers with
+retrieved/oracle/null/foreign memory and original source text.
+
+The stopping rule compares each metric with its best meaningful reference:
+a loss decrease of at least 1% relative, or a score increase of at least 0.01
+(one percentage point), resets patience. Metrics are retrieval loss, oracle
+answer CE, source hit@1/@k, oracle/retrieved answer accuracy, and retrieved
+accuracy minus null/foreign accuracy. Any one can justify continuing. Small
+changes accumulate against the reference; rebounds below earlier best values
+do not reset patience. This is a conservative budget heuristic, not a proof of
+convergence. Defaults are configurable. `training-status.json` records the
+reason, best values and number of reviews without improvement. Resume restores
+the decision from saved reviews; it does not reset patience. Different scoring
+versions or question samples start a new comparison history.
+
+Cheap 32-question group-level validation still runs every 100 steps. Monitoring
 samples are not a substitute for full validation or the untouched final test.
 
 ## Why HNSW

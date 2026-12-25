@@ -186,18 +186,19 @@ def test_train_bank_evaluate_and_stale_index(tmp_path,monkeypatch):
         bank.load_bank(build_args.output,cp,data)
 
 
-def test_progress_pauses_resumes_and_preserves_training_sequence(tmp_path,monkeypatch):
+def test_progress_continues_automatically_and_preserves_training_sequence(tmp_path,monkeypatch):
     import progress
     monkeypatch.setattr(progress,'generate',lambda *args:'A. explanation')
     data,_=fixture_data(tmp_path)
     monkeypatch.setattr(run,'load_model',tiny)
     cfg=config();cfg.update(steps=4,progress_every=2,validation_every=1)
     cfg_path=tmp_path/'config.json';cfg_path.write_text(json.dumps(cfg))
-    out=tmp_path/'paused'
+    out=tmp_path/'reviewed'
     args=Namespace(data_dir=data,output=out,config=cfg_path,device='cpu',resume=None)
     run.train(args)
-    assert torch.load(out/'last.pt',weights_only=True)['step']==2
-    assert not (out/'step-000004.pt').exists()
+    assert torch.load(out/'last.pt',weights_only=True)['step']==4
+    assert (out/'step-000004.pt').exists()
+    assert json.loads((out/'training-status.json').read_text())['event']=='completed'
     snapshot=(out/'step-000002.pt').read_bytes()
     report2=json.loads((out/'progress-000002.json').read_text())
     assert report2['passages']==3
@@ -241,17 +242,19 @@ def test_interrupted_review_retried_before_training(tmp_path,monkeypatch):
     with pytest.raises(RuntimeError,match='interrupted diagnostic'):
         run.train(args)
     assert torch.load(out/'last.pt',weights_only=True)['step']==2
-    monkeypatch.setattr(run,'review',real_review)
+    def review_with_legacy_first_report(*review_args):
+        report=real_review(*review_args)
+        if review_args[-1]==2:
+            path=out/'progress-000002.json'
+            legacy=json.loads(path.read_text());legacy.pop('scoring_version')
+            path.write_text(json.dumps(legacy))
+        return report
+    monkeypatch.setattr(run,'review',review_with_legacy_first_report)
     args.resume=out/'last.pt'
     run.train(args)
     assert (out/'progress-000002.json').exists()
-    assert torch.load(out/'last.pt',weights_only=True)['step']==2
-    assert not (out/'step-000004.pt').exists()
-    # Old strict scores must not be interpreted as a change in model quality.
-    old_path=out/'progress-000002.json'
-    old_report=json.loads(old_path.read_text());old_report.pop('scoring_version')
-    old_path.write_text(json.dumps(old_report))
-    run.train(args)
+    assert torch.load(out/'last.pt',weights_only=True)['step']==4
+    assert (out/'step-000004.pt').exists()
     new_report=json.loads((out/'progress-000004.json').read_text())
     assert new_report['change_since_previous']['correct_answers'] is None
     assert 'Scoring rules changed' in new_report['change_since_previous']['accuracy_comparison_note']
@@ -284,3 +287,56 @@ def test_bank_uses_shared_option_scoring(monkeypatch):
     monkeypatch.setattr(bank,'generate',lambda *args:'A. one hour')
     result=bank.answer_record(None,None,{'question':'When?', 'answers':['A']},None)
     assert result['correct'] and not result['valid'] and not result['strict_correct']
+
+
+
+def plateau_report(step,loss=2.,hit=.25,correct=20,version='leading-option-v1'):
+    return dict(step=step,complete=True,scoring_version=version,question_ids=['fixed-sample'],questions=100,
+        retrieval=dict(loss=loss,hit_at_1=hit,hit_at_k=hit),oracle_answer_ce=2.,
+        metrics=dict(oracle=dict(correct=correct),retrieved=dict(correct=correct)),
+        retrieved_minus_null=0.,retrieved_minus_foreign=0.)
+
+
+def test_early_stopping_thresholds_and_scoring_reset(tmp_path):
+    from early_stopping import DEFAULTS,decide
+    for step,loss in enumerate([2.,1.999,1.998,1.997],1):
+        (tmp_path/f'progress-{step:06d}.json').write_text(json.dumps(plateau_report(step,loss)))
+    assert not decide(tmp_path,3,DEFAULTS)['stop']
+    state=decide(tmp_path,4,DEFAULTS)
+    assert state['stop'] and state['reviews_without_improvement']==3
+    # A meaningful search improvement is enough even with flat answer accuracy.
+    (tmp_path/'progress-000004.json').write_text(json.dumps(plateau_report(4,1.95)))
+    state=decide(tmp_path,4,DEFAULTS)
+    assert not state['stop'] and state['improved_metrics']==['retrieval_loss']
+    # Improvements are compared to best, not rebounds from a worse prior review.
+    (tmp_path/'progress-000005.json').write_text(json.dumps(plateau_report(5,2.1)))
+    (tmp_path/'progress-000006.json').write_text(json.dumps(plateau_report(6,2.)))
+    assert decide(tmp_path,6,DEFAULTS)['reviews_without_improvement']==2
+    (tmp_path/'progress-000007.json').write_text(json.dumps(plateau_report(7,version='new-rule')))
+    state=decide(tmp_path,7,DEFAULTS)
+    assert not state['stop'] and state['baseline_step']==7
+
+
+def test_automatic_early_stop_and_resume_does_not_reset_patience(tmp_path,monkeypatch):
+    data,_=fixture_data(tmp_path)
+    monkeypatch.setattr(run,'load_model',tiny)
+    def fixed_review(model,tok,data,out,step):
+        report=plateau_report(step)
+        (out/f'progress-{step:06d}.json').write_text(json.dumps(report))
+        return report
+    monkeypatch.setattr(run,'review',fixed_review)
+    cfg=config();cfg.update(steps=6,progress_every=1,early_stopping_patience=2)
+    cfg_path=tmp_path/'config.json';cfg_path.write_text(json.dumps(cfg))
+    out=tmp_path/'train'
+    args=Namespace(data_dir=data,output=out,config=cfg_path,device='cpu',resume=None)
+    run.train(args)
+    assert torch.load(out/'last.pt',weights_only=True)['step']==3
+    status=json.loads((out/'training-status.json').read_text())
+    assert status['event']=='early_stopped'
+    assert status['early_stopping']['reviews_without_improvement']==2
+    assert not (out/'step-000004.pt').exists()
+    old_log=(out/'train.jsonl').read_text()
+    args.resume=out/'last.pt'
+    run.train(args)
+    assert (out/'train.jsonl').read_text()==old_log
+    assert torch.load(out/'last.pt',weights_only=True)['step']==3
